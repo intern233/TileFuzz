@@ -16,7 +16,6 @@ Three components:
    fast, high-yield arms.
 """
 from collections import Counter
-import math
 import random
 
 from .runtime import _SLICE_TARGETS
@@ -89,7 +88,16 @@ class NoveltyCalibrator:
         nb = sum(b["novel_bugs"] for b in self.stats.values())
         rt = sum(b["repeat_tests"] for b in self.stats.values())
         rb = sum(b["repeat_bugs"] for b in self.stats.values())
-        return (nb + 1.0) / (nt + 2.0), (rb + 1.0) / (rt + 2.0)
+        total_tests = nt + rt
+        total_bugs = nb + rb
+        if total_bugs <= 0:
+            rate = 1.0 / (total_tests + 2.0)
+            return rate, rate
+        p_bar = total_bugs / max(1, total_tests)
+        prior = 2.0
+        q1 = (nb + prior * p_bar) / (nt + prior)
+        q0 = (rb + prior * p_bar) / (rt + prior)
+        return q1, q0
 
     def q1_q0(self, mode: str):
         """Conditional novel-bug probabilities (q1, q0) for `mode`, shrunk toward global."""
@@ -142,19 +150,12 @@ class ArmStats:
         return sum(1 for c in self.proxy_species.values() if c == 1)
 
     def unseen_proxy(self) -> float:
-        """Probability that the next test hits at least one unseen proxy feature."""
+        """Good-Turing unseen mass of a proxy-feature draw (f1 / M), in [0, 1]."""
         if self.tests <= 0:
             return 1.0
         if self.proxy_total <= 0:
             return 0.0
-        f1 = self.proxy_singletons()
-        if f1 <= 0:
-            return 0.0
-        if f1 >= self.proxy_total:
-            return 1.0
-        k_bar = self.proxy_total / self.tests
-        # 1 - (1 - f1/M)^(M/n), bounded strictly in [0, 1].
-        return 1.0 - math.exp(k_bar * math.log1p(-f1 / self.proxy_total))
+        return self.proxy_singletons() / self.proxy_total
 
     def observe(self, seconds: float, bug_species_id=None, proxy_features=None) -> None:
         self.tests += 1

@@ -92,6 +92,20 @@ class TestSchedulerAndBandit(unittest.TestCase):
             counts[bandit.choose(("depleted", "productive", "slow"), "exec", cal, rng)] += 1
         self.assertGreater(counts["productive"], 150)
 
+    def test_calibrator_shrinkage_when_repeat_tests_zero(self):
+        cal = NoveltyCalibrator()
+        for i in range(20):
+            cal.observe("exec", novel_proxy=True, novel_bug=(i == 0))
+        q1, q0 = cal.q1_q0("exec")
+        # With zero repeat tests observed, q0 shrinks to empirical rate (~0.05), never 0.5
+        self.assertLess(q0, 0.1)
+        self.assertAlmostEqual(q1, q0, places=5)
+        # Once repeat tests observe 0 bugs, q1 rises well above q0
+        for _ in range(40):
+            cal.observe("exec", novel_proxy=False, novel_bug=False)
+        q1_after, q0_after = cal.q1_q0("exec")
+        self.assertGreater(q1_after, q0_after * 5.0)
+
     def test_fixed_structure_ablation_keeps_structure_fixed(self):
         rng = random.Random(3)
         sched = SliceScheduler("tilelang", names=("cast",), structures=2, structure_seed=5)
