@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tilefuzz"
+version = "0.1.0"
+description = "Feature-slice compiler fuzzer for GPU tile DSLs (TileLang, Triton, cuTile)"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+tilefuzz = "tilefuzz.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tilefuzz*", "tools*"]

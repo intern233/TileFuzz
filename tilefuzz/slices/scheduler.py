@@ -1,0 +1,547 @@
+"""Adaptive scheduling over feature slices, generation strategies, and targets.
+
+Supports three scheduler modes:
+- 'stads' (default): Good-Turing / STADS expected discovery per second across
+  slices (Böhme, TOSEM'18), AETG greedy pairwise knob selection within a slice
+  (Cohen et al., TSE'97), Zest/FairFuzz rarity-weighted lowering-seed mutation,
+  and known-core / known-mechanism quarantine.
+- 'bayesian': Cost-aware Bayesian discovery-rate Thompson Sampling
+  (tilefuzz.slices.bandit) unifying slice selection, generation strategy
+  ({aetg, mutate_seed, mutate_interesting}), and target selection under one
+  statistical metric: expected novel bug species per GPU-second.
+- 'uniform': Uniform random slice and knob sampling baseline for ablation.
+"""
+from collections import Counter
+import itertools
+import random
+import zlib
+
+from tilefuzz.triage import NOISE_ROOTS, species
+
+from . import SLICES, available, path_features
+from .bandit import DiscoveryBandit, NoveltyCalibrator, target_mode
+from .base import (
+    CONFIG_KNOBS,
+    DEFAULT_CONFIG_PROB,
+    HIP_TARGETS,
+    PDL_TARGETS,
+    TARGETS,
+    drop_inert_configs,
+)
+
+SCHEDULER_MODES = ("stads", "bayesian", "uniform")
+STRATEGIES = ("aetg", "mutate_seed", "mutate_interesting")
+
+
+def pairs(params):
+    items = sorted((k, str(v)) for k, v in params.items())
+    return {f"{a}={x}&{b}={y}" for (a, x), (b, y) in itertools.combinations(items, 2)}
+
+
+class SliceState:
+    def __init__(self):
+        self.tests = 0
+        self.passed = 0
+        self.rejected = 0
+        self.covered = set()      # pair cells seen at least once
+        self.single = set()       # pair cells seen in exactly one test
+        self.buckets = Counter()  # non-noise failure buckets of this slice
+        # Failure species for discovery estimation: either a bucket or, for a
+        # known mechanism, 'mechanism:<id>' so duplicate buckets count as one.
+        self.species = Counter()
+        self.noise = Counter()    # noise roots (unsupported_feature, resources, ...)
+        self.interesting = []     # params dicts worth mutating, newest last
+        self.seconds = 0.0        # moving average test time
+        self.cells_per_test = 0   # knob-pair cells of one program
+        self.cores = []           # [core dict, bucket, root cause] from reduced failures
+        self.lowering = Counter()  # lowering feature -> tests that showed it
+        self.lowered = 0          # tests that reported lowering features
+        self.seeds = []           # [params, novel lowering features] of passing programs
+
+    def discovery(self, cell_weight, lowering_weight=0.0):
+        bugs = sum(1 for c in self.species.values() if c == 1)
+        cells = len(self.single) / max(1, self.tests * self.cells_per_test)
+        lowering = self.lowering_single() / max(1, self.lowered)
+        return (bugs + 1) / (self.tests + 2) + cell_weight * cells + lowering_weight * lowering
+
+    def lowering_single(self):
+        return sum(1 for c in self.lowering.values() if c == 1)
+
+    def rarity(self, seed):
+        return 1.0 / min(self.lowering[f] or 1 for f in seed[1])
+
+    def snapshot(self):
+        return {
+            "tests": self.tests,
+            "passed": self.passed,
+            "rejected": self.rejected,
+            "covered": sorted(self.covered),
+            "single": sorted(self.single),
+            "buckets": dict(self.buckets),
+            "species": dict(self.species),
+            "noise": dict(self.noise),
+            "interesting": self.interesting,
+            "seconds": self.seconds,
+            "cells_per_test": self.cells_per_test,
+            "cores": self.cores,
+            "lowering": dict(self.lowering),
+            "lowered": self.lowered,
+            "seeds": self.seeds,
+        }
+
+    @classmethod
+    def restore(cls, data):
+        state = cls()
+        state.tests, state.passed, state.rejected = data["tests"], data["passed"], data["rejected"]
+        state.covered, state.single = set(data["covered"]), set(data["single"])
+        state.buckets, state.noise = Counter(data["buckets"]), Counter(data["noise"])
+        state.species = Counter(data.get("species", data["buckets"]))
+        state.interesting, state.seconds = list(data["interesting"]), float(data["seconds"])
+        state.cells_per_test = int(data.get("cells_per_test", 0))
+        state.cores = [[dict(kept), bucket, cause] for kept, bucket, cause in data.get("cores", [])]
+        state.lowering = Counter(data.get("lowering", {}))
+        state.lowered = int(data.get("lowered", 0))
+        state.seeds = [[dict(params), list(novel)] for params, novel in data.get("seeds", [])]
+        return state
+
+
+# Knobs a fixed-structure ablation still varies: shapes, tails, extents,
+# launch configurations, and compiler options. Everything else is structure.
+SHAPE_KNOBS = frozenset((
+    "shape", "tail", "dynamic", "batch", "m", "n", "k", "kloop", "bm", "bn", "bk", "gm", "gn",
+    "gk", "sq", "sk", "d", "qtail", "ktail", "rows", "block", "blocks", "slots", "trips",
+    "row_extent", "col_extent", "row_pad", "tile", "grid", "origin",
+))
+CONFIGURATION_KNOBS = frozenset((
+    "warps", "warps2", "threads", "threads2", "pair", "stages", "opt", "opt2", "lat",
+    "tma", "policy", "kpack", "unroll", "sched", "flatten", "ws", "disallow", "hint",
+    "cache", "evict", "scache", "sevict", "coalesced", "disable_tma",
+))
+
+
+def variable_knobs(slice_, backend, dtypes=False):
+    """Knobs varied in fixed-structure ablation (plus dtype knobs when dtypes=True)."""
+    from .dtypes import DTYPES
+
+    space = slice_.space(backend)
+    free = {
+        k
+        for k in space
+        if k in SHAPE_KNOBS or k in CONFIGURATION_KNOBS or k in CONFIG_KNOBS or k.startswith("cfg_")
+    }
+    if dtypes:
+        free |= {k for k, values in space.items() if all(v in DTYPES for v in values)}
+    return free
+
+
+def _apply_target(params, space, target, rng):
+    """Apply bandit-selected target to sampled params, activating target-gated knobs."""
+    if target is None or "cfg_target" not in space or target not in space["cfg_target"]:
+        return params
+    prev = params.get("cfg_target", "native")
+    params["cfg_target"] = target
+    if target != prev:
+        if "cfg_amd" in space and target in HIP_TARGETS and rng.random() >= DEFAULT_CONFIG_PROB:
+            params["cfg_amd"] = rng.choice(space["cfg_amd"])
+        if "cfg_pdl" in space and target in PDL_TARGETS and rng.random() >= DEFAULT_CONFIG_PROB:
+            params["cfg_pdl"] = rng.choice(space["cfg_pdl"])
+    drop_inert_configs(params)
+    return params
+
+
+class SliceScheduler:
+    def __init__(
+        self,
+        backend,
+        names=None,
+        candidates=16,
+        mutate_prob=0.3,
+        epsilon=0.15,
+        cell_weight=0.25,
+        interesting_max=64,
+        adaptive=True,
+        scheduler_mode=None,
+        warmup=3,
+        min_explore=0.02,
+        lowering_weight=0.25,
+        seeds_max=256,
+        structures=0,
+        structure_dtypes=False,
+        structure_seed=0,
+        mechanisms=None,
+    ):
+        if scheduler_mode is None:
+            scheduler_mode = "stads" if adaptive else "uniform"
+        if scheduler_mode not in SCHEDULER_MODES:
+            raise ValueError(f"Unknown scheduler mode {scheduler_mode!r}; expected one of {SCHEDULER_MODES}")
+        self.backend = backend
+        self.scheduler_mode = scheduler_mode
+        self.adaptive = scheduler_mode != "uniform"
+        self.mechanisms = mechanisms
+        self.structure_count, self.structure_dtypes = structures, structure_dtypes
+        self.structure_seed = structure_seed
+        self._structures = {}
+        self.names = available(backend, names)
+        if not self.names:
+            raise ValueError(f"No slices available for {backend}")
+        self.candidates, self.mutate_prob, self.epsilon = candidates, mutate_prob, epsilon
+        self.cell_weight, self.interesting_max = cell_weight, interesting_max
+        self.lowering_weight, self.seeds_max = lowering_weight, seeds_max
+        self.warmup, self.min_explore = warmup, min_explore
+        self.avoided = Counter()
+        self.states = {name: SliceState() for name in self.names}
+        self.choices = Counter()
+
+        # Bayesian discovery-rate bandits (used when scheduler_mode == 'bayesian').
+        self.calibrator = NoveltyCalibrator()
+        self.slice_bandit = DiscoveryBandit(self.names)
+        self.strategy_bandit = DiscoveryBandit(STRATEGIES)
+        self.target_bandit = DiscoveryBandit(TARGETS.get(backend, ("native",)))
+        self._last_decision = None  # (slice_name, strategy, target)
+
+    # ---- selection ----------------------------------------------------------
+    def estimate(self, name):
+        if self.scheduler_mode == "bayesian":
+            return self.slice_bandit.expected_rate(name, "exec", self.calibrator)
+        state = self.states[name]
+        return state.discovery(self.cell_weight, self.lowering_weight) / max(state.seconds, 0.5)
+
+    def choose_slice(self, rng=random):
+        if self.scheduler_mode == "uniform":
+            return rng.choice(self.names)
+        if self.scheduler_mode == "bayesian":
+            return self.slice_bandit.choose(self.names, "exec", self.calibrator, rng)
+        if rng.random() < self.epsilon:
+            return rng.choice(self.names)
+        cold = [name for name in self.names if self.states[name].tests < self.warmup]
+        if cold:
+            return min(cold, key=lambda name: (self.states[name].tests, self.names.index(name)))
+        weights = [self.estimate(name) for name in self.names]
+        return rng.choices(self.names, weights=weights, k=1)[0]
+
+    def structures(self, name):
+        """Fixed structural knobs for fixed-structure ablation."""
+        if name not in self._structures:
+            from . import make_program
+
+            slice_ = SLICES[name]
+            srng = random.Random(self.structure_seed * 1000003 + zlib.crc32(f"{self.backend}:{name}".encode()))
+            free = variable_knobs(slice_, self.backend, self.structure_dtypes)
+            self._structures[name] = [
+                {
+                    k: v
+                    for k, v in make_program(name, slice_.sample(srng, self.backend), self.backend).params.items()
+                    if k not in free
+                }
+                for _ in range(self.structure_count)
+            ]
+        return self._structures[name]
+
+    def _with_structure(self, name, params, rng, keep=False):
+        if not self.structure_count:
+            return params
+        options = self.structures(name)
+        if keep:
+            chosen = max(options, key=lambda option: sum(params.get(k) == v for k, v in option.items()))
+        else:
+            chosen = rng.choice(options)
+        return dict(params, **chosen)
+
+    def sample(self, rng=random):
+        """Fallback: draw one legalized program without duplicate or quarantine filtering."""
+        from . import make_program
+
+        name = self.choose_slice(rng)
+        self.choices[name] += 1
+        self._last_decision = (name, "aetg", "native")
+        params = self._with_structure(name, SLICES[name].sample(rng, self.backend), rng)
+        program = make_program(name, params, self.backend)
+        self._last_decision = (name, "aetg", program.params.get("cfg_target", "native"))
+        return program
+
+    def _choose_strategy(self, state, rng):
+        if self.scheduler_mode == "uniform":
+            return "aetg"
+        if self.scheduler_mode == "bayesian":
+            eligible = ["aetg"]
+            if state.seeds:
+                eligible.append("mutate_seed")
+            if state.interesting:
+                eligible.append("mutate_interesting")
+            return self.strategy_bandit.choose(eligible, "exec", self.calibrator, rng)
+        if (state.interesting or state.seeds) and rng.random() < self.mutate_prob:
+            if state.seeds and (not state.interesting or rng.random() < 0.5):
+                return "mutate_seed"
+            return "mutate_interesting"
+        return "aetg"
+
+    def _mutate(self, name, slice_, state, strategy, space, free, rng, accept):
+        from . import make_program
+
+        mutable = sorted(k for k in space if free is None or k in free)
+        if not mutable:
+            return None
+        for _ in range(4):
+            if strategy == "mutate_seed" and state.seeds:
+                seed = rng.choices(state.seeds, weights=[state.rarity(s) for s in state.seeds], k=1)[0]
+                base = dict(seed[0])
+            elif state.interesting:
+                base = dict(rng.choice(state.interesting[-16:]))
+            else:
+                return None
+            for knob in rng.sample(mutable, k=min(len(mutable), rng.choice((1, 1, 2)))):
+                base[knob] = rng.choice(space[knob])
+            program = make_program(name, self._with_structure(name, base, rng, keep=True), self.backend)
+            if accept is not None and not accept(program):
+                continue
+            if self.adaptive and self.known(program, rng):
+                continue
+            return program
+        return None
+
+    def next(self, rng=random, accept=None):
+        """Return the next legalized SliceProgram, or None if all candidates were filtered."""
+        from . import make_program
+
+        name = self.choose_slice(rng)
+        slice_ = SLICES[name]
+        state = self.states[name]
+        space = slice_.space(self.backend)
+        free = variable_knobs(slice_, self.backend, self.structure_dtypes) if self.structure_count else None
+        strategy = self._choose_strategy(state, rng)
+
+        if strategy in ("mutate_seed", "mutate_interesting"):
+            program = self._mutate(name, slice_, state, strategy, space, free, rng, accept)
+            if program is not None:
+                self.choices[name] += 1
+                self._last_decision = (name, strategy, program.params.get("cfg_target", "native"))
+                return program
+            # All mutation redraws were filtered: fall through to fresh sampling.
+            strategy = "aetg"
+
+        target = None
+        if self.scheduler_mode == "bayesian" and "cfg_target" in space:
+            target = self.target_bandit.choose(
+                space["cfg_target"],
+                lambda t: target_mode(t, self.backend),
+                self.calibrator,
+                rng,
+            )
+
+        best, best_score = None, -1
+        for _ in range(self.candidates):
+            sampled = slice_.sample(rng, self.backend)
+            if target is not None:
+                _apply_target(sampled, space, target, rng)
+            program = make_program(name, self._with_structure(name, sampled, rng), self.backend)
+            if accept is not None and not accept(program):
+                continue
+            if self.adaptive and self.known(program, rng):
+                continue
+            score = len(pairs(program.params) - state.covered) if self.adaptive else 0
+            if score > best_score:
+                best, best_score = program, score
+            if not self.adaptive:
+                break
+        if best is not None:
+            self.choices[name] += 1
+            self._last_decision = (name, "aetg", best.params.get("cfg_target", "native"))
+        return best
+
+    def known(self, program, rng=random):
+        """True to skip a candidate matching a saturated bug core or known mechanism."""
+        from .minimize import matches
+
+        state = self.states[program.slice]
+        for kept, bucket, _ in state.cores:
+            hits = state.buckets[bucket]
+            if hits >= 3 and matches(program.params, kept) and rng.random() >= max(self.min_explore, 3 / hits):
+                self.avoided[program.slice, bucket] += 1
+                return True
+        if self.mechanisms is not None:
+            found = self.mechanisms.match(program.slice, program.params)
+            if found is not None and rng.random() >= found[1]:
+                self.avoided[program.slice, "mechanism:" + found[0]] += 1
+                return True
+        return False
+
+    def add_core(self, program, kept, bucket, root_cause):
+        state = self.states.get(program.slice)
+        entry = [dict(kept), bucket, root_cause]
+        if state is not None and entry not in state.cores:
+            state.cores.append(entry)
+
+    def find_core(self, program, root_cause, bucket=None, accept=None):
+        """Return (core, bucket) of a recorded core matching `program`, or None."""
+        from .minimize import matches
+
+        state = self.states.get(program.slice)
+        for kept, known, cause in (state.cores if state else []):
+            if (
+                cause == root_cause
+                and bucket in (None, known)
+                and (accept is None or accept(known))
+                and matches(program.params, kept)
+            ):
+                return kept, known
+        return None
+
+    def cores_of(self, program, bucket):
+        state = self.states.get(program.slice)
+        return sum(1 for _, known, _ in (state.cores if state else []) if known == bucket)
+
+    # ---- feedback -----------------------------------------------------------
+    def observe(self, program, root_cause=None, bucket=None, seconds=0.0, lowering=None, mechanism=None):
+        """Record one executed test result and update coverage + bandit statistics."""
+        state = self.states.get(program.slice)
+        if state is None:
+            return False
+        fresh_lowering = []
+        if lowering:
+            state.lowered += 1
+            fresh_lowering = sorted(f for f in lowering if f not in state.lowering)
+            state.lowering.update(lowering)
+            if fresh_lowering and bucket is None:
+                state.seeds.append([dict(program.params), fresh_lowering])
+                if len(state.seeds) > self.seeds_max:
+                    state.seeds.remove(min(state.seeds, key=state.rarity))
+        state.tests += 1
+        state.seconds = seconds if state.tests == 1 else 0.9 * state.seconds + 0.1 * seconds
+        cells = pairs(program.params)
+        state.cells_per_test = max(state.cells_per_test, len(cells))
+        fresh = cells - state.covered
+        state.single -= cells - fresh
+        state.single |= fresh
+        state.covered |= fresh
+        novel_bucket = False
+        species_id = None
+        novel_species = False
+        if bucket is None:
+            state.passed += 1
+        elif root_cause in NOISE_ROOTS:
+            state.noise[root_cause] += 1
+            state.rejected += root_cause == "unsupported_feature"
+        else:
+            novel_bucket = bucket not in state.buckets
+            state.buckets[bucket] += 1
+            species_id = "mechanism:" + mechanism if mechanism else bucket
+            novel_species = species_id not in state.species
+            state.species[species_id] += 1
+        if mechanism is None and (novel_bucket or len(fresh) >= 8):
+            state.interesting.append(dict(program.params))
+            del state.interesting[: -self.interesting_max]
+
+        # Update Bayesian discovery bandits when active.
+        if self.scheduler_mode == "bayesian":
+            last = self._last_decision
+            strategy = last[1] if last and last[0] == program.slice else "aetg"
+            target = program.params.get("cfg_target", "native")
+            mode = target_mode(target, self.backend)
+            proxy_features = lowering if lowering else path_features(program)
+            self.calibrator.observe(mode, bool(fresh_lowering) or bool(fresh), novel_species)
+            self.slice_bandit.observe(program.slice, seconds, species_id, proxy_features)
+            self.strategy_bandit.observe(strategy, seconds, species_id, proxy_features)
+            self.target_bandit.observe(target, seconds, species_id, proxy_features)
+        self._last_decision = None
+        return novel_bucket or bool(fresh) or bool(fresh_lowering)
+
+    def merge_species(self, slice_name, mechanisms):
+        """Fold restored buckets belonging to known mechanisms into one species each."""
+        state = self.states.get(slice_name)
+        if state is None:
+            return 0
+        merged_species, merged = Counter(), 0
+        for bucket, count in state.buckets.items():
+            mechanism = mechanisms.get(bucket)
+            merged_species["mechanism:" + mechanism if mechanism else bucket] += count
+            merged += mechanism is not None
+        state.species = merged_species
+        return merged
+
+    # ---- reporting and persistence ------------------------------------------
+    def stats(self):
+        return {
+            name: {
+                "tests": s.tests,
+                "passed": s.passed,
+                "rejected": s.rejected,
+                "noise": dict(s.noise),
+                "buckets": dict(s.buckets.most_common()),
+                "bug_species": species(s.buckets, samples=s.tests),
+                "pair_cells_covered": len(s.covered),
+                "pair_cells_single": len(s.single),
+                "lowering_features": len(s.lowering),
+                "lowering_single": s.lowering_single(),
+                "lowering_tests": s.lowered,
+                "lowering_seeds": len(s.seeds),
+                "mean_seconds": round(s.seconds, 2),
+                "estimate": round(self.estimate(name), 5),
+                "chosen": self.choices[name],
+                "cores": [
+                    {"bucket": bucket, "root_cause": cause, "core": kept} for kept, bucket, cause in s.cores
+                ],
+                "avoided": {b: n for (slice_name, b), n in self.avoided.items() if slice_name == name},
+            }
+            for name, s in self.states.items()
+        }
+
+    def bandit_stats(self):
+        """Bayesian scheduler summary (calibrator q1/q0 and strategy/target arms)."""
+        if self.scheduler_mode != "bayesian":
+            return None
+        return {
+            "calibrator": self.calibrator.summary(),
+            "strategies": self.strategy_bandit.stats("exec", self.calibrator),
+            "targets": self.target_bandit.stats(lambda t: target_mode(t, self.backend), self.calibrator),
+        }
+
+    def lowering_stats(self):
+        """Lowering features aggregated across all slices."""
+        union = Counter()
+        for state in self.states.values():
+            union.update(state.lowering)
+        kinds = Counter(feature.split(":", 1)[0] for feature in union)
+        return {
+            "features": len(union),
+            "single": sum(1 for c in union.values() if c == 1),
+            "tests": sum(s.lowered for s in self.states.values()),
+            "by_kind": dict(kinds.most_common()),
+            "seeds": sum(len(s.seeds) for s in self.states.values()),
+        }
+
+    def snapshot(self):
+        data = {
+            "version": 1,
+            "backend": self.backend,
+            "scheduler_mode": self.scheduler_mode,
+            "names": self.names,
+            "states": {name: s.snapshot() for name, s in self.states.items()},
+            "choices": dict(self.choices),
+            "avoided": [[slice_name, bucket, n] for (slice_name, bucket), n in self.avoided.items()],
+        }
+        if self.scheduler_mode == "bayesian":
+            data["bandits"] = {
+                "calibrator": self.calibrator.snapshot(),
+                "slices": self.slice_bandit.snapshot(),
+                "strategies": self.strategy_bandit.snapshot(),
+                "targets": self.target_bandit.snapshot(),
+            }
+        return data
+
+    def restore(self, data):
+        if data.get("version") != 1 or data.get("backend") != self.backend:
+            raise ValueError("Incompatible slice scheduler state")
+        for name, state in data["states"].items():
+            if name in self.states:
+                self.states[name] = SliceState.restore(state)
+        self.choices = Counter(data.get("choices", {}))
+        avoided = data.get("avoided", [])
+        self.avoided = Counter(
+            {(entry[0], entry[1]): entry[2] for entry in avoided} if isinstance(avoided, list) else {}
+        )
+        bandits = data.get("bandits")
+        if isinstance(bandits, dict):
+            self.calibrator = NoveltyCalibrator.restore(bandits.get("calibrator"))
+            self.slice_bandit = DiscoveryBandit.restore(bandits.get("slices", {}))
+            self.strategy_bandit = DiscoveryBandit.restore(bandits.get("strategies", {}))
+            self.target_bandit = DiscoveryBandit.restore(bandits.get("targets", {}))

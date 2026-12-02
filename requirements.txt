@@ -1,0 +1,6 @@
+# Core fuzzer and CPU unit tests require only the Python standard library.
+# GPU execution requires PyTorch (CUDA) and at least one target DSL backend:
+#   torch>=2.4
+#   tilelang     # https://github.com/tile-ai/tilelang
+#   triton       # https://github.com/triton-lang/triton
+#   cuda-tile    # https://github.com/NVIDIA/cutile-python
