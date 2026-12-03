@@ -35,6 +35,7 @@ from .gluon import GluonSlice
 from .tlayout import TlayoutSlice
 from .special import SpecialSlice
 from .strided import StridedSlice
+from .pipeline import PipelineSlice
 from .base import drop_inert_configs, pdl_rewrite
 from .emi import emi_rewrite
 from .conv import conv_dims
@@ -44,7 +45,7 @@ SLICES = {s.name: s for s in (CastSlice(), ReduceSlice(), ScanSlice(), GemmSlice
                               EdgeSlice(), ScheduleSlice(), DynShapeSlice(), ThreadSlice(), ComposeSlice(),
                               WarpSlice(), ScaledSlice(), ConvSlice(), GmmSlice(), WspecSlice(), DecodeSlice(), BsparseSlice(), PyfrontSlice(),
                               LinattnSlice(), MoeSlice(), GluonSlice(), TlayoutSlice(), AttnbwdSlice(),
-                              SpecialSlice(), StridedSlice())}
+                              SpecialSlice(), StridedSlice(), PipelineSlice())}
 
 
 def available(backend, names=None):
@@ -101,20 +102,14 @@ def slice_origin(program):
         return f"special {p['op']} {p['dt']}>{p['out_dt']} {p['regime']} n{p['n']}"
     if program.slice == 'strided':
         return f"strided {p['layout']} {p['op']} {p['dt']}>{p['out_dt']} {p['rows']}x{p['cols']} dyn={p['dyn_stride']}"
+    if program.slice == 'pipeline':
+        return f"pipeline {p['mma_dt']}>{p['stage2']}>{p['stage3']}>{p['out_dt']} {p['bm']}x{p['bn']}x{p['bk']}"
     if program.slice == 'gemm':
         return f"gemm {p['mma_dt']}>{p['acc']} tA{p['trans_a']} tB{p['trans_b']}"
     if program.slice == 'atomic':
         return f"atomic {p['op']} {p['in_dt']} {p['contention']} slots{p['slots']}"
     if program.slice == 'round':
         return f"round {p['src']}>{p['via']}>{p['dst']} {p.get('mode', 'rtne')}"
-    if program.slice == 'special':
-        features.add(f"path:special {params['op']}@{params['dt']}>{params['out_dt']}")
-        features.add(f"path:special regime={params['regime']} n={params['n']}")
-        return features
-    if program.slice == 'strided':
-        features.add(f"path:strided {params['layout']}@{params['op']} {params['dt']}>{params['out_dt']}")
-        features.add(f"path:strided {params['rows']}x{params['cols']} dyn={params['dyn_stride']}")
-        return features
     if program.slice == 'math':
         return f"math {p['fn']} {p['in_dt']} {p['values']}" + (' widen' if p['widen'] else '')
     if program.slice == 'layout':
@@ -221,6 +216,10 @@ def _path_features(program):
     if program.slice == 'strided':
         features.add(f"path:strided {params['layout']}@{params['op']} {params['dt']}>{params['out_dt']}")
         features.add(f"path:strided {params['rows']}x{params['cols']} dyn={params['dyn_stride']}")
+        return features
+    if program.slice == 'pipeline':
+        features.add(f"path:pipeline {params['mma_dt']}>{params['stage2']}>{params['stage3']}")
+        features.add(f"path:pipeline {params['stage2']}>{params['out_dt']} {params['bm']}x{params['bn']}")
         return features
     if program.slice == 'math':
         fn = plan['fn']

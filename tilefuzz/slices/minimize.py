@@ -51,8 +51,8 @@ ORDER = ('cfg_target', 'cfg_emi', 'cfg_amd', 'cfg_pass2', 'cfg_pass', 'cfg_opt_e
          'trips', 'inputs', 'stage_in', 'body',
          'nnz', 'qtail', 'ktail', 'bound', 'div', 'kmode', 'pmode', 'amode', 'causal', 'sq', 'sk', 'd',
          'acc_mode', 'kloop', 'stages', 'loop', 'kpack', 'areg', 'policy', 'clear_accum', 'gm', 'gn',
-         'gk', 'm', 'k', 'bm', 'bn', 'bk', 'trans_a', 'trans_b', 'prec', 'acc', 'kind', 'core_dt',
-         'op', 'acc_dt', 'in_dt', 'dt', 'mma_dt', 'fn')
+         'gk', 'm', 'k', 'bm', 'bn', 'bk', 'trans_a', 'trans_b', 'prec', 'acc', 'mid_stage', 'stage2', 'stage3',
+         'kind', 'core_dt', 'op', 'acc_dt', 'in_dt', 'dt', 'mma_dt', 'fn')
 
 # cuTile layout and loop knobs: spelling and hint knobs right after the
 # configuration knobs (the target stays first), the early exit last
@@ -182,4 +182,12 @@ def signature(program):
 
 
 def matches(params, kept):
-    return all(params.get(k) == v for k, v in kept.items())
+    """True when `params` matches every knob in `kept` (treating cfg_pass/cfg_pass2 symmetrically)."""
+    pass_set = {params.get('cfg_pass', 'none'), params.get('cfg_pass2', 'none')} - {'none', None}
+    for k, v in kept.items():
+        if k in ('cfg_pass', 'cfg_pass2') and v not in ('none', None):
+            if v not in pass_set:
+                return False
+        elif params.get(k) != v:
+            return False
+    return True

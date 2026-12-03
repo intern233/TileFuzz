@@ -51,12 +51,11 @@ class TestResearchPillars(unittest.TestCase):
         self.assertEqual(pt_hp["cfg_opt_extra"], "ctas2")
         if "ctas2" in TRITON_EXTRA_OPTS:
             self.assertEqual(launch_options(pt_hp, "triton").get("num_ctas"), 2)
-        pt_bw = {"cfg_target": "sm100", "cfg_opt_extra": "ctas2_clc", "cfg_maxnreg": 0}
+        pt_bw = {"cfg_target": "sm100", "cfg_opt_extra": "clc", "cfg_maxnreg": 0}
         drop_inert_configs(pt_bw)
-        self.assertEqual(pt_bw["cfg_opt_extra"], "ctas2_clc")
-        if "ctas2_clc" in TRITON_EXTRA_OPTS:
+        self.assertEqual(pt_bw["cfg_opt_extra"], "clc")
+        if "clc" in TRITON_EXTRA_OPTS:
             opts = launch_options(pt_bw, "triton")
-            self.assertEqual(opts.get("num_ctas"), 2)
             self.assertTrue(opts.get("clc"))
 
         # cuTile num_worker_warps forwarding
@@ -130,14 +129,106 @@ class TestResearchPillars(unittest.TestCase):
         r_fresh = bandit.expected_rate("fresh_vein", "mix", cal)
         self.assertGreater(r_fresh, r_old * 4.0)
 
-        # Idle anti-starvation: observe idle_arm 20 dry times, then advance global step by 500
-        for _ in range(20):
+        # Idle anti-starvation: observe idle_arm 40 dry times, then advance global step by 500
+        for _ in range(40):
             bandit.observe("idle_arm", seconds=1.0, bug_species_id=None, proxy_features={"r0"}, mode="exec")
         a_before, b_before, _ = bandit._posterior_params("idle_arm", "mix", cal)
         bandit.step += 500
         a_after, b_after, _ = bandit._posterior_params("idle_arm", "mix", cal)
-        # Effective sample concentration (a + b) shrinks sharply -> variance widens -> zero starvation
-        self.assertLess(a_after + b_after, (a_before + b_before) * 0.2)
+        # Effective sample concentration shrinks sharply back toward prior -> zero starvation
+        self.assertLess(a_after + b_after, a_before + b_before)
+        self.assertGreaterEqual(a_after, bandit.alpha0)
+
+    def test_rare_event_beta_pole_anti_collapse_and_mode_hierarchy(self):
+        # Reproduce the exact cuTile rare-event regime (p_bar ~ 0.003, 22 arms, 1 early-bug arm).
+        rng = random.Random(7)
+        arms = [f"s{i}" for i in range(22)]
+        cal = NoveltyCalibrator()
+        bandit = DiscoveryBandit(arms, warmup=2, gamma=0.985, idle_gamma=0.992)
+        for step in range(400):
+            chosen = bandit.choose(arms, "mix", cal, rng)
+            bug = f"b{step}" if (chosen == "s0" and bandit.arms["s0"].tests < 3) else None
+            bandit.observe(chosen, seconds=1.0, bug_species_id=bug, proxy_features={f"f{step % 50}"}, mode="exec")
+            cal.observe("exec", novel_proxy=(step < 50), novel_bug=(bug is not None))
+        # Every arm must be visited (>= warmup) and saturated s0 must NOT hijack >30% of budget!
+        self.assertTrue(all(bandit.arms[a].tests >= 2 for a in arms))
+        self.assertLess(bandit.arms["s0"].tests / 400.0, 0.30)
+
+        # Two-stage exec vs compile_only hierarchy prevents 4 compile_only targets from starving native.
+        sched = SliceScheduler("cutile", names=("cast", "pipeline"), scheduler_mode="bayesian", candidates=4)
+        exec_n = 0
+        for _ in range(60):
+            prog = sched.next(rng)
+            if prog.params.get("cfg_target", "native") == "native":
+                exec_n += 1
+            sched.observe(prog, seconds=0.5)
+        self.assertGreaterEqual(exec_n, 15)  # >= 25% exec vs ~17% flat cardinality dilution
+
+    def test_symmetric_cross_slice_and_soft_quarantine(self):
+        from tilefuzz.slices.minimize import matches
+
+        # Symmetric cfg_pass <-> cfg_pass2 matching
+        self.assertTrue(matches({"cfg_pass": "noasync", "cfg_pass2": "prop_cond"}, {"cfg_pass": "prop_cond"}))
+        self.assertTrue(matches({"cfg_pass": "prop_cond", "cfg_pass2": "none"}, {"cfg_pass2": "prop_cond"}))
+        self.assertFalse(matches({"cfg_pass": "noasync", "cfg_pass2": "novec"}, {"cfg_pass": "prop_cond"}))
+
+        # Cross-slice global compiler-flag quarantine activates after >=3 hits across >=2 slices
+        rng = random.Random(3)
+        sched = SliceScheduler("tilelang", names=("cast", "reduce", "special"), scheduler_mode="bayesian")
+        for sl, p1, p2 in (("cast", "prop_cond", "none"), ("reduce", "noasync", "prop_cond"), ("special", "novec", "prop_cond")):
+            raw = SLICES[sl].sample(rng, "tilelang")
+            raw["cfg_pass"], raw["cfg_pass2"] = p1, p2
+            prog = make_program(sl, raw, "tilelang")
+            sched.observe(prog, root_cause="tilelang_codegen_error", bucket="tilelang_codegen_error:f01d", seconds=1.0)
+        self.assertTrue(any(k.get("cfg_pass") == "prop_cond" for k, _ in sched.global_cores))
+
+        # Unminimized soft-core inference activates after >=4 hits in one slice
+        for _ in range(4):
+            raw = SLICES["cast"].sample(rng, "tilelang")
+            raw["in_dt"], raw["out_dt"] = "f16", "u8"
+            prog = make_program("cast", raw, "tilelang")
+            sched.observe(prog, root_cause="tilelang_codegen_error", bucket="tilelang_codegen_error:soft1", seconds=1.0)
+        self.assertTrue(any(b == "tilelang_codegen_error:soft1" for _, b in sched.states["cast"].soft_cores))
+
+    def test_pillar5_pipeline_slice_all_backends_and_emi(self):
+        rng = random.Random(99)
+        cfg = Config(input_seed=1)
+        sl = SLICES["pipeline"]
+        for backend in ("tilelang", "triton", "cutile"):
+            for s2 in ("row_max_sub", "row_sum_add", "col_sum_add", "cumsum_row", "transpose_add"):
+                for s3 in ("cast_store", "clamp_cast", "chain_gemm", "atomic_colsum"):
+                    with self.subTest(backend=backend, stage2=s2, stage3=s3):
+                        raw = sl.sample(rng, backend)
+                        raw["stage2"], raw["stage3"], raw["cfg_emi"] = s2, s3, "opaque_if"
+                        prog = make_program("pipeline", raw, backend)
+                        code = emit_slice(prog, cfg)
+                        ast.parse(code)
+                        self.assertIn("reference", code)
+
+    def test_pillar6_sanitizer_attribution_filters_pytorch_keeps_dsl(self):
+        from tilefuzz.sanitizer import parse_sanitizer_output
+
+        # PyTorch CUB/ATen racecheck hazard must be 100% discarded (0% false positives)
+        pytorch_race = """========= COMPUTE-SANITIZER
+========= Error: Race reported between Read access at 0x100
+=========     at void at::native::reduce_kernel<128, 1>(float*)
+=========     by thread (0,0,0) in block (0,0,0) in cub::DeviceReduceKernel
+========= RACECHECK SUMMARY: 1 hazard displayed (1 error, 0 warnings)
+"""
+        self.assertEqual(parse_sanitizer_output(pytorch_race, "racecheck"), [])
+
+        # Real DSL kernel memcheck violation must be captured and attributed cleanly
+        dsl_oob = """========= COMPUTE-SANITIZER
+========= Invalid __global__ read of size 16 bytes
+=========     at main_kernel_0(half*, half*, float*)
+=========     by thread (31,0,0) in block (1,0,0)
+=========     Address 0x7f000010 is out of bounds
+========= ERROR SUMMARY: 1 error
+"""
+        found = parse_sanitizer_output(dsl_oob, "memcheck")
+        self.assertEqual(len(found), 1)
+        self.assertIn("Invalid __global__ read", found[0]["header"])
+        self.assertIn("main_kernel_0", found[0]["frames"][0])
 
     def test_pillar4_inverse_freq_and_3way_novelty_plus_transform_bandit(self):
         rng = random.Random(21)

@@ -83,6 +83,7 @@ class BugType(Enum):
     COMPILE_CRASH = "compile_crash"
     RUNTIME_CRASH = "runtime_crash"
     WRONG_RESULT = "wrong_result"
+    SANITIZER_ERROR = "sanitizer_error"
     TIMEOUT = "timeout"
     ORACLE_UNSTABLE = "oracle_unstable"
 
@@ -182,6 +183,55 @@ class Oracle:
             except OSError:
                 pass
         return None
+
+    def test_sanitizer(self, program: SliceProgram, tool: str = "memcheck") -> Optional[BugReport]:
+        """Re-execute a passing SliceProgram under NVIDIA compute-sanitizer (DSL frames only)."""
+        from tilefuzz.sanitizer import build_sanitizer_command, find_compute_sanitizer, parse_sanitizer_output
+        from tilefuzz.slices import slice_origin
+
+        if not find_compute_sanitizer():
+            return None
+        code = self.emit_code(program)
+        options = dict(self.backend_impl.execution_options())
+        scratch = tempfile.mkdtemp(prefix="tilefuzz_san_")
+        options["env"] = dict(options.get("env", os.environ), TMPDIR=scratch)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, prefix="tilefuzz_san_") as f:
+            f.write(code)
+            script_path = f.name
+        try:
+            cmd = build_sanitizer_command(tool, self.backend_impl.execution_command(script_path))
+            result = run_isolated(cmd, timeout=min(90.0, self._timeout(program)), **options)
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            violations = parse_sanitizer_output(combined, tool)
+            if not violations:
+                return None
+            first = violations[0]
+            root_cause = f"sanitizer_{tool}"
+            summary = f"SanitizerError({tool}): {first['header']} | in {first['frames'][0]}\n{first['text']}"
+            bucket, key = failure_bucket(
+                summary, root_cause, location=f"sanitizer:{tool}", origin=slice_origin(program)
+            )
+            params, dtype, compute_kind = self._meta(program)
+            return BugReport(
+                bug_type=BugType.SANITIZER_ERROR,
+                error_message=_bounded(summary),
+                params=params,
+                dtype=dtype,
+                compute_kind=compute_kind,
+                generated_code=code,
+                root_cause=root_cause,
+                location=f"sanitizer:{tool}",
+                failure_bucket=bucket,
+                failure_key=key,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
 
     def _failure(self, program: SliceProgram, code: str, error_msg: str) -> BugReport:
         from tilefuzz.slices import slice_origin

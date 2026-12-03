@@ -28,10 +28,11 @@ class Config:
     known_mechanism_rules: str = ""          # JSON triage rules path (hot-reloaded on every failure)
     known_mechanism_explore: float = 0.05    # default residual exploration rate for known mechanisms
 
-    # Differential checking and layered localization on new non-noise buckets.
+    # Differential checking, selective sanitizer oracle, and layered localization.
     cross_dsl: bool = True
     cross_dsl_backends: Tuple[str, ...] = () # empty = all other installed DSLs
     localize: bool = True
+    sanitizer_prob: float = 0.0              # >0: selective compute-sanitizer audit on passing exec tests
 
     # Execution timeouts and persistence.
     compile_timeout: float = 60.0            # seconds per compiled variant

@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-cross-dsl", action="store_true", help="Disable cross-DSL twin checks on new buckets.")
     parser.add_argument("--cross-dsl-backends", default="", help="Comma-separated twin backends to run.")
     parser.add_argument("--no-localize", action="store_true", help="Disable inline layered localization on new buckets.")
+    parser.add_argument(
+        "--sanitizer-prob",
+        type=float,
+        default=0.0,
+        help="Base probability of secondary compute-sanitizer audit on passing executable tests (0 = off).",
+    )
 
     # Execution & persistence
     parser.add_argument("--compile-timeout", type=float, default=60.0, help="Timeout seconds per compiled variant.")
@@ -146,6 +152,7 @@ def main(argv=None) -> int:
         cross_dsl=not args.no_cross_dsl,
         cross_dsl_backends=_parse_csv(args.cross_dsl_backends),
         localize=not args.no_localize,
+        sanitizer_prob=args.sanitizer_prob,
         compile_timeout=args.compile_timeout,
         execute_timeout=args.execute_timeout,
         save_passed_code=args.save_passed_code,

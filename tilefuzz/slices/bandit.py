@@ -1,19 +1,24 @@
-"""Non-stationary discounted Bayesian discovery-rate bandit for adaptive fuzzing.
+"""Non-stationary rare-event-safe Bayesian discovery-rate bandit for adaptive fuzzing.
 
-Optimizes expected novel bug species per GPU-second across four hierarchical
-decision levels (slice, generation strategy, target architecture, and compiler
-stress transform):
+Optimizes expected novel bug species per GPU-second across five hierarchical
+decision levels (slice, generation strategy, execution mode, target architecture,
+and compiler stress transform):
 
-1. Non-stationary discounted discovery tracking (gamma=0.99): reacts rapidly to
+1. Rare-event-safe Jeffreys-stabilized Empirical-Bayes prior (alpha0=0.5):
+   prevents Beta(alpha << 1, beta) pole collapse at 0 when empirical bug rates
+   are small (e.g. p_bar ~ 1e-3 in mature backends), while preserving exact
+   Empirical-Bayes calibration of the prior mean E[theta] = p_eff.
+2. Non-stationary discounted discovery tracking (gamma=0.985): reacts rapidly to
    newly struck bug veins and decays depleted arms smoothly even when core
    quarantine prevents old singleton bugs from repeating.
-2. Empirical mode-mixture calibration (Law of Total Probability): estimates
+3. Empirical mode-mixture calibration (Law of Total Probability): estimates
    P(novel bug | novel proxy, mode) separately for 'exec' vs 'compile_only'
    modes with shrinkage toward the global rate, and weights each arm by its
    true empirical exec/compile_only mixture.
-3. Idle-age posterior variance restoration (gamma_idle=0.9985): widens the Beta
-   posterior of unvisited arms as global steps advance, guaranteeing strictly
-   positive exploration probability (zero starvation) without a fixed epsilon.
+4. Idle-age posterior variance restoration (idle_gamma=0.992) + cold-start
+   warmup: widens the Beta posterior of unvisited arms as global steps advance,
+   guaranteeing strictly positive exploration probability (zero starvation)
+   without a fixed epsilon.
 """
 from collections import Counter
 import random
@@ -173,7 +178,7 @@ class ArmStats:
         proxy_features=None,
         mode: str = "exec",
         step: int = 0,
-        gamma: float = 0.99,
+        gamma: float = 0.985,
     ) -> None:
         self.tests += 1
         if mode == "exec":
@@ -220,21 +225,25 @@ class ArmStats:
 
 
 class DiscoveryBandit:
-    """Cost-aware discounted Thompson Sampling bandit with idle anti-starvation."""
+    """Cost-aware Jeffreys-stabilized discounted Thompson Sampling bandit."""
 
     def __init__(
         self,
         arms=(),
-        m0: float = 2.0,
+        alpha0: float = 0.5,
+        p_floor: float = 0.005,
         min_seconds: float = 0.2,
-        gamma: float = 0.99,
-        idle_gamma: float = 0.9985,
+        gamma: float = 0.985,
+        idle_gamma: float = 0.992,
+        warmup: int = 2,
     ):
         self.arms = {name: ArmStats() for name in arms}
-        self.m0 = float(m0)
+        self.alpha0 = float(alpha0)
+        self.p_floor = float(p_floor)
         self.min_seconds = float(min_seconds)
         self.gamma = float(gamma)
         self.idle_gamma = float(idle_gamma)
+        self.warmup = int(warmup)
         self.step = 0
 
     def _default_seconds(self) -> float:
@@ -257,19 +266,23 @@ class DiscoveryBandit:
         arm = self.arms.setdefault(name, ArmStats())
         u_proxy = arm.unseen_proxy()
         cost = max(arm.seconds if arm.tests > 0 and arm.seconds > 0 else self._default_seconds(), self.min_seconds)
-        # Idle-age uncertainty inflation: unvisited arms gradually recover variance -> zero starvation.
+        # Idle-age uncertainty inflation: unvisited arms smoothly recover prior variance -> zero starvation.
         idle = max(0, self.step - arm.last_step) if arm.tests > 0 else 0
         idle_w = self.idle_gamma**idle if idle > 0 else 1.0
         n_eff = arm.disc_n * idle_w
         if not calibrator.has_bug_signal():
             eff_s = n_eff * u_proxy
-            alpha = max(1e-3, eff_s + 1.0)
-            beta = max(1e-3, max(0.0, n_eff - eff_s) + 1.0)
+            alpha = max(self.alpha0, eff_s + self.alpha0)
+            beta = max(self.alpha0, max(0.0, n_eff - eff_s) + self.alpha0)
         else:
+            # Jeffreys shape floor (alpha0=0.5) prevents Beta(alpha<<1, beta) pole collapse
+            # under rare bug discovery rates while matching prior mean E[theta] = p_eff.
             p_pred = self._prior_bug_prob(arm, mode, calibrator, u_proxy)
+            p_eff = min(0.5, max(self.p_floor, p_pred))
+            beta_prior = self.alpha0 * (1.0 - p_eff) / p_eff
             s_eff = min(n_eff, arm.disc_bugs * idle_w)
-            alpha = max(1e-3, s_eff + self.m0 * p_pred)
-            beta = max(1e-3, max(0.0, n_eff - s_eff) + self.m0 * (1.0 - p_pred))
+            alpha = self.alpha0 + s_eff
+            beta = max(self.alpha0, beta_prior + max(0.0, n_eff - s_eff))
         return alpha, beta, cost
 
     def expected_rate(self, name: str, mode, calibrator: NoveltyCalibrator) -> float:
@@ -283,12 +296,18 @@ class DiscoveryBandit:
         return rng.betavariate(alpha, beta) / cost
 
     def choose(self, eligible, mode_of, calibrator: NoveltyCalibrator, rng=random) -> str:
-        """Select the eligible arm with the highest sampled discovery rate per second."""
+        """Select the eligible arm with warmup fairness, then Thompson-sampled rate/second."""
         candidates = list(eligible)
         if not candidates:
             raise ValueError("DiscoveryBandit.choose called with no eligible arms")
         if len(candidates) == 1:
             return candidates[0]
+        if self.warmup > 0:
+            cold = [n for n in candidates if self.arms.setdefault(n, ArmStats()).tests < self.warmup]
+            if cold:
+                min_t = min(self.arms[n].tests for n in cold)
+                least = [n for n in cold if self.arms[n].tests == min_t]
+                return rng.choice(least)
         best_arm, best_score = candidates[0], -1.0
         for name in candidates:
             mode = mode_of(name) if callable(mode_of) else mode_of
@@ -326,10 +345,12 @@ class DiscoveryBandit:
 
     def snapshot(self) -> dict:
         return {
-            "m0": self.m0,
+            "alpha0": self.alpha0,
+            "p_floor": self.p_floor,
             "min_seconds": self.min_seconds,
             "gamma": self.gamma,
             "idle_gamma": self.idle_gamma,
+            "warmup": self.warmup,
             "step": self.step,
             "arms": {name: arm.snapshot() for name, arm in self.arms.items()},
         }
@@ -337,10 +358,12 @@ class DiscoveryBandit:
     @classmethod
     def restore(cls, data: dict) -> "DiscoveryBandit":
         bandit = cls(
-            m0=data.get("m0", 2.0),
+            alpha0=data.get("alpha0", 0.5),
+            p_floor=data.get("p_floor", 0.005),
             min_seconds=data.get("min_seconds", 0.2),
-            gamma=data.get("gamma", 0.99),
-            idle_gamma=data.get("idle_gamma", 0.9985),
+            gamma=data.get("gamma", 0.985),
+            idle_gamma=data.get("idle_gamma", 0.992),
+            warmup=data.get("warmup", 2),
         )
         bandit.step = int(data.get("step", 0))
         for name, arm_data in (data.get("arms") or {}).items():

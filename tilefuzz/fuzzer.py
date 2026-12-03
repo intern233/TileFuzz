@@ -74,7 +74,7 @@ class TileFuzz:
         "slices", "scheduler", "candidates", "mutate_prob", "epsilon",
         "structures", "structure_dtypes", "minimize", "minimize_budget",
         "max_cores", "cross_dsl", "cross_dsl_backends", "localize",
-        "known_mechanism_explore",
+        "sanitizer_prob", "known_mechanism_explore",
     )
 
     def __init__(self, config: Config = DEFAULT_CONFIG, resume_dir: Optional[str] = None):
@@ -459,11 +459,34 @@ class TileFuzz:
         return program
 
     def _execute(self, program: SliceProgram):
+        from tilefuzz.sanitizer import should_audit
+        from tilefuzz.slices.bandit import target_mode
+
         self._inflight = (self._attempt, program.to_dict())
         started = time.monotonic()
         bug = self.oracle.test(program)
         seconds = time.monotonic() - started
         lowering = self.oracle.last_lowering
+
+        # Secondary hardware-sanitizer oracle on passing executable programs.
+        if (
+            bug is None
+            and self.config.sanitizer_prob > 0.0
+            and target_mode(program.params.get("cfg_target", "native"), self.backend) == "exec"
+        ):
+            run_san, tool = should_audit(program, self.config.sanitizer_prob, random)
+            if run_san:
+                san_t0 = time.monotonic()
+                san_bug = self.oracle.test_sanitizer(program, tool)
+                san_tests = 1
+                if san_bug is not None:
+                    # Confirm deterministic reproduction before accepting as a sanitizer bug.
+                    san_tests += 1
+                    confirm = self.oracle.test_sanitizer(program, tool)
+                    if confirm is not None and confirm.root_cause == san_bug.root_cause:
+                        bug = san_bug
+                self._count_route("sanitizer", time.monotonic() - san_t0, san_tests)
+
         self._inflight = None
         self.stats.total_tested += 1
         return bug, seconds, lowering
@@ -544,8 +567,9 @@ class TileFuzz:
         if not self.config.minimize or bug.root_cause in NOISE_ROOTS:
             return
         wrong = bug.bug_type is BugType.WRONG_RESULT
-        generic = not wrong and diagnostic_free(bug.failure_key or "")
-        by_core = wrong or generic
+        sanitizer_err = bug.bug_type is BugType.SANITIZER_ERROR
+        generic = not wrong and not sanitizer_err and diagnostic_free(bug.failure_key or "")
+        by_core = wrong or generic or sanitizer_err
 
         if generic:
             base = bug.failure_key
@@ -573,6 +597,10 @@ class TileFuzz:
 
         def still_fails(candidate: SliceProgram) -> bool:
             self.slice_reduction_tests += 1
+            if sanitizer_err:
+                tool = bug.root_cause.removeprefix("sanitizer_")
+                result = self.oracle.test_sanitizer(candidate, tool)
+                return result is not None and result.root_cause == bug.root_cause
             result = self.oracle.test(candidate)
             if result is None:
                 return False
@@ -611,6 +639,8 @@ class TileFuzz:
         if bug.root_cause in NOISE_ROOTS:
             return
         wrong = bug.bug_type is BugType.WRONG_RESULT
+        san = bug.bug_type is BugType.SANITIZER_ERROR
+        san_tool = bug.root_cause.removeprefix("sanitizer_") if san else ""
         minimized = getattr(bug, "minimized", None)
         target = SliceProgram.from_dict(minimized["program"]) if minimized else program
         backends = self._twin_backends()
@@ -620,7 +650,7 @@ class TileFuzz:
             for twin in derive_twins(target, backends, self.config):
                 backend = twin.program.backend
                 runs = executes(twin.program)
-                if wrong and not runs:
+                if (wrong or san) and not runs:
                     outcomes.append({
                         "backend": backend,
                         "status": "skipped: compile only",
@@ -631,7 +661,10 @@ class TileFuzz:
                     continue
                 if backend not in self._twin_oracles:
                     self._twin_oracles[backend] = Oracle(self.config, backend)
-                report = self._twin_oracles[backend].test(twin.program)
+                if san:
+                    report = self._twin_oracles[backend].test_sanitizer(twin.program, san_tool)
+                else:
+                    report = self._twin_oracles[backend].test(twin.program)
                 if report is None:
                     status = "passes"
                 elif report.root_cause in NOISE_ROOTS or "TILESMITH_REJECTED=" in report.error_message:
@@ -655,7 +688,7 @@ class TileFuzz:
         bug.cross_dsl = {"verdict": verdict, "twins": outcomes, "backends": list(backends)}
 
     def _localize(self, program: SliceProgram, bug: BugReport):
-        if bug.root_cause in LOCALIZE_NOISE or bug.root_cause == "timeout":
+        if bug.root_cause in LOCALIZE_NOISE or bug.root_cause == "timeout" or bug.bug_type is BugType.SANITIZER_ERROR:
             return
         if self.localize_tests > 0.1 * self.stats.total_tested + 40:
             return

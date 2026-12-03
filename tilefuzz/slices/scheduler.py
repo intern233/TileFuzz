@@ -40,6 +40,7 @@ _TRIPLE_KNOBS = frozenset((
     "cfg_target", "cfg_pass", "cfg_pass2", "cfg_opt_extra", "cfg_emi", "cfg_pdl",
     "cfg_amd", "cfg_worker_warps", "dt", "in_dt", "out_dt", "mma_dt", "acc",
     "op", "kind", "fn", "layout", "regime", "mode", "case", "loop", "stage",
+    "stage2", "stage3", "mid_stage",
 ))
 
 
@@ -102,6 +103,8 @@ class SliceState:
         self.seconds = 0.0         # moving average test time
         self.cells_per_test = 0    # knob-pair cells of one program
         self.cores = []            # [core dict, bucket, root cause] from reduced failures
+        self.soft_cores = []       # [core dict, bucket] inferred from repeated unminimized hits
+        self.bucket_samples = {}   # bucket -> recent params dicts (max 4) for soft-core inference
         self.lowering = Counter()  # lowering feature -> tests that showed it
         self.lowered = 0           # tests that reported lowering features
         self.seeds = []            # [params, novel lowering features] of passing programs
@@ -142,6 +145,7 @@ class SliceState:
             "seconds": self.seconds,
             "cells_per_test": self.cells_per_test,
             "cores": self.cores,
+            "soft_cores": self.soft_cores,
             "lowering": dict(self.lowering),
             "lowered": self.lowered,
             "seeds": self.seeds,
@@ -162,6 +166,7 @@ class SliceState:
         state.interesting, state.seconds = list(data["interesting"]), float(data["seconds"])
         state.cells_per_test = int(data.get("cells_per_test", 0))
         state.cores = [[dict(kept), bucket, cause] for kept, bucket, cause in data.get("cores", [])]
+        state.soft_cores = [[dict(kept), bucket] for kept, bucket in data.get("soft_cores", [])]
         state.lowering = Counter(data.get("lowering", {}))
         state.lowered = int(data.get("lowered", 0))
         state.seeds = [[dict(params), list(novel)] for params, novel in data.get("seeds", [])]
@@ -278,12 +283,19 @@ class SliceScheduler:
         self.states = {name: SliceState() for name in self.names}
         self.choices = Counter()
 
-        # Hierarchical discounted Bayesian bandits (active when scheduler_mode == 'bayesian').
+        # Cross-slice compiler-flag quarantine (stops global cfg_* crash storms across slices).
+        self.global_cores = []           # [cfg_core_dict, bucket]
+        self.global_bucket_hits = Counter()
+        self._global_bucket_slices = {}  # bucket -> set of slices that hit it
+        self._global_bucket_cfgs = {}    # bucket -> list of recent cfg_* dicts
+
+        # Hierarchical rare-event-safe discounted Bayesian bandits (active in 'bayesian' mode).
         self.calibrator = NoveltyCalibrator()
-        self.slice_bandit = DiscoveryBandit(self.names)
-        self.strategy_bandit = DiscoveryBandit(STRATEGIES)
-        self.target_bandit = DiscoveryBandit(TARGETS.get(backend, ("native",)))
-        self.transform_bandit = DiscoveryBandit(TRANSFORMS)
+        self.slice_bandit = DiscoveryBandit(self.names, warmup=2, idle_gamma=0.992)
+        self.strategy_bandit = DiscoveryBandit(STRATEGIES, warmup=2, idle_gamma=0.985)
+        self.mode_bandit = DiscoveryBandit(("exec", "compile_only"), warmup=2, idle_gamma=0.985)
+        self.target_bandit = DiscoveryBandit(TARGETS.get(backend, ("native",)), warmup=1, idle_gamma=0.99)
+        self.transform_bandit = DiscoveryBandit(TRANSFORMS, warmup=2, idle_gamma=0.985)
         self._last_decision = None  # (slice_name, strategy, target, transform)
 
     # ---- selection ----------------------------------------------------------
@@ -453,8 +465,18 @@ class SliceScheduler:
 
         target = None
         if self.scheduler_mode == "bayesian" and "cfg_target" in space:
+            eligible_targets = list(space["cfg_target"])
+            exec_targets = [t for t in eligible_targets if target_mode(t, self.backend) == "exec"]
+            comp_targets = [t for t in eligible_targets if target_mode(t, self.backend) != "exec"]
+            if exec_targets and comp_targets:
+                chosen_mode = self.mode_bandit.choose(
+                    ("exec", "compile_only"), lambda m: m, self.calibrator, rng
+                )
+                pool = exec_targets if chosen_mode == "exec" else comp_targets
+            else:
+                pool = eligible_targets
             target = self.target_bandit.choose(
-                space["cfg_target"],
+                pool,
                 lambda t: target_mode(t, self.backend),
                 self.calibrator,
                 rng,
@@ -493,7 +515,7 @@ class SliceScheduler:
         return best
 
     def known(self, program, rng=random):
-        """True to skip a candidate matching a saturated bug core or known mechanism."""
+        """True to skip a candidate matching a saturated bug core, soft core, global cfg core, or known mechanism."""
         from .minimize import matches
 
         state = self.states[program.slice]
@@ -502,6 +524,16 @@ class SliceScheduler:
             if hits >= 3 and matches(program.params, kept) and rng.random() >= max(self.min_explore, 3 / hits):
                 self.avoided[program.slice, bucket] += 1
                 return True
+        for kept, bucket in state.soft_cores:
+            hits = state.buckets[bucket]
+            if hits >= 4 and matches(program.params, kept) and rng.random() >= max(self.min_explore, 3 / hits):
+                self.avoided[program.slice, bucket] += 1
+                return True
+        for kept, bucket in self.global_cores:
+            hits = self.global_bucket_hits[bucket]
+            if hits >= 3 and matches(program.params, kept) and rng.random() >= max(self.min_explore, 3 / hits):
+                self.avoided[program.slice, "global:" + bucket] += 1
+                return True
         if self.mechanisms is not None:
             found = self.mechanisms.match(program.slice, program.params)
             if found is not None and rng.random() >= found[1]:
@@ -509,11 +541,52 @@ class SliceScheduler:
                 return True
         return False
 
+    @staticmethod
+    def _nondefault_cfg(params) -> dict:
+        return {
+            k: v
+            for k, v in params.items()
+            if k.startswith("cfg_") and v not in ("none", "native", 0, 1, False, None)
+        }
+
+    @staticmethod
+    def _intersect_params(samples, cfg_only=False) -> dict:
+        """Non-default parameter intersection across failing samples (symmetric on cfg_pass/cfg_pass2)."""
+        if len(samples) < 2:
+            return {}
+        out = {}
+        # Symmetric pass-set intersection for TileLang cfg_pass/cfg_pass2.
+        pass_sets = [
+            {s.get("cfg_pass", "none"), s.get("cfg_pass2", "none")} - {"none", None}
+            for s in samples
+        ]
+        common_passes = set.intersection(*pass_sets) if pass_sets else set()
+        if len(common_passes) == 1:
+            out["cfg_pass"] = next(iter(common_passes))
+        # Direct key intersection for all other non-default knobs.
+        keys = set.intersection(*(set(s.keys()) for s in samples))
+        for k in sorted(keys):
+            if k in ("cfg_pass", "cfg_pass2"):
+                continue
+            if cfg_only and not k.startswith("cfg_"):
+                continue
+            vals = {s[k] for s in samples}
+            if len(vals) == 1:
+                v = next(iter(vals))
+                if v not in ("none", "native", 0, False, None) and not (k in ("cfg_fusion", "cfg_ftz", "cfg_ctas") and v == 1):
+                    out[k] = v
+        return out
+
     def add_core(self, program, kept, bucket, root_cause):
         state = self.states.get(program.slice)
         entry = [dict(kept), bucket, root_cause]
         if state is not None and entry not in state.cores:
             state.cores.append(entry)
+        # Pure compiler-config cores generalize across slices immediately.
+        if kept and all(k.startswith("cfg_") for k in kept):
+            gentry = [dict(kept), bucket]
+            if gentry not in self.global_cores:
+                self.global_cores.append(gentry)
 
     def find_core(self, program, root_cause, bucket=None, accept=None):
         """Return (core, bucket) of a recorded core matching `program`, or None."""
@@ -572,9 +645,38 @@ class SliceScheduler:
         else:
             novel_bucket = bucket not in state.buckets
             state.buckets[bucket] += 1
+            self.global_bucket_hits[bucket] += 1
             species_id = "mechanism:" + mechanism if mechanism else bucket
             novel_species = species_id not in state.species
             state.species[species_id] += 1
+
+            # Infer soft quarantine core when a bucket repeats >=4x in one slice without a covering core.
+            from .minimize import matches
+
+            covered = any(b == bucket and matches(program.params, k) for k, b, _ in state.cores)
+            if not covered:
+                bs = state.bucket_samples.setdefault(bucket, [])
+                bs.append(dict(program.params))
+                del bs[:-4]
+                if state.buckets[bucket] >= 4 and len(bs) >= 3:
+                    inferred = self._intersect_params(bs[-3:], cfg_only=False)
+                    if inferred:
+                        entry = [inferred, bucket]
+                        if entry not in state.soft_cores and len(state.soft_cores) < 32:
+                            state.soft_cores.append(entry)
+
+            # Infer cross-slice global cfg_* quarantine when a bucket hits >=3x across >=2 slices.
+            gslices = self._global_bucket_slices.setdefault(bucket, set())
+            gslices.add(program.slice)
+            gcfgs = self._global_bucket_cfgs.setdefault(bucket, [])
+            gcfgs.append(dict(program.params))
+            del gcfgs[:-4]
+            if self.global_bucket_hits[bucket] >= 3 and len(gslices) >= 2 and len(gcfgs) >= 3:
+                gcore = self._intersect_params(gcfgs[-3:], cfg_only=True)
+                if gcore:
+                    gentry = [gcore, bucket]
+                    if gentry not in self.global_cores and len(self.global_cores) < 32:
+                        self.global_cores.append(gentry)
         if mechanism is None and (novel_bucket or len(fresh) >= 8 or len(fresh_triples) >= 12):
             state.interesting.append(dict(program.params))
             del state.interesting[: -self.interesting_max]
@@ -589,6 +691,7 @@ class SliceScheduler:
             self.calibrator.observe(mode, bool(fresh_lowering) or bool(fresh) or bool(fresh_triples), novel_species)
             self.slice_bandit.observe(program.slice, seconds, species_id, proxy_features, mode=mode)
             self.strategy_bandit.observe(strategy, seconds, species_id, proxy_features, mode=mode)
+            self.mode_bandit.observe(mode, seconds, species_id, proxy_features, mode=mode)
             self.target_bandit.observe(target, seconds, species_id, proxy_features, mode=mode)
             self.transform_bandit.observe(transform, seconds, species_id, proxy_features, mode=mode)
         self._last_decision = None
@@ -636,12 +739,14 @@ class SliceScheduler:
         }
 
     def bandit_stats(self):
-        """Bayesian scheduler summary across all 4 hierarchical bandit levels."""
+        """Bayesian scheduler summary across all hierarchical bandit levels."""
         if self.scheduler_mode != "bayesian":
             return None
         return {
             "calibrator": self.calibrator.summary(),
+            "slices": self.slice_bandit.stats("mix", self.calibrator),
             "strategies": self.strategy_bandit.stats("mix", self.calibrator),
+            "modes": self.mode_bandit.stats(lambda m: m, self.calibrator),
             "targets": self.target_bandit.stats(lambda t: target_mode(t, self.backend), self.calibrator),
             "transforms": self.transform_bandit.stats("mix", self.calibrator),
         }
@@ -669,12 +774,15 @@ class SliceScheduler:
             "states": {name: s.snapshot() for name, s in self.states.items()},
             "choices": dict(self.choices),
             "avoided": [[slice_name, bucket, n] for (slice_name, bucket), n in self.avoided.items()],
+            "global_cores": self.global_cores,
+            "global_bucket_hits": dict(self.global_bucket_hits),
         }
         if self.scheduler_mode == "bayesian":
             data["bandits"] = {
                 "calibrator": self.calibrator.snapshot(),
                 "slices": self.slice_bandit.snapshot(),
                 "strategies": self.strategy_bandit.snapshot(),
+                "modes": self.mode_bandit.snapshot(),
                 "targets": self.target_bandit.snapshot(),
                 "transforms": self.transform_bandit.snapshot(),
             }
@@ -691,11 +799,15 @@ class SliceScheduler:
         self.avoided = Counter(
             {(entry[0], entry[1]): entry[2] for entry in avoided} if isinstance(avoided, list) else {}
         )
+        self.global_cores = [[dict(k), b] for k, b in data.get("global_cores", [])]
+        self.global_bucket_hits = Counter(data.get("global_bucket_hits", {}))
         bandits = data.get("bandits")
         if isinstance(bandits, dict):
             self.calibrator = NoveltyCalibrator.restore(bandits.get("calibrator"))
             self.slice_bandit = DiscoveryBandit.restore(bandits.get("slices", {}))
             self.strategy_bandit = DiscoveryBandit.restore(bandits.get("strategies", {}))
+            if "modes" in bandits:
+                self.mode_bandit = DiscoveryBandit.restore(bandits["modes"])
             self.target_bandit = DiscoveryBandit.restore(bandits.get("targets", {}))
             if "transforms" in bandits:
                 self.transform_bandit = DiscoveryBandit.restore(bandits["transforms"])

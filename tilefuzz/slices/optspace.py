@@ -114,11 +114,10 @@ _TRITON_EXTRA_SPECS = {
     "occ_sched": ({"max_occupancy", "sched4reg"}, {"max_occupancy": 2, "sched4reg": True}),
     "ctas2": ({"num_ctas"}, {"num_ctas": 2}),
     "clc": ({"clc"}, {"clc": True}),
-    "ctas2_clc": ({"num_ctas", "clc"}, {"num_ctas": 2, "clc": True}),
 }
 
 HOPPER_ONLY_TRITON_OPTS = frozenset(("ctas2",))
-BLACKWELL_ONLY_TRITON_OPTS = frozenset(("clc", "ctas2_clc"))
+BLACKWELL_ONLY_TRITON_OPTS = frozenset(("clc",))
 BLACKWELL_TARGETS = ("sm100", "sm120")
 
 
