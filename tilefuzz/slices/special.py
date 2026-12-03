@@ -366,6 +366,7 @@ class SpecialSlice(Slice):
             "",
             SOURCES,
             "",
+            "inf, nan = float('inf'), float('nan')",
             f"PLAN = {plan_data!r}",
             "",
             self.kernel_source(params, plan, backend),

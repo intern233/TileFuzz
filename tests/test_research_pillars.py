@@ -101,6 +101,13 @@ class TestResearchPillars(unittest.TestCase):
                         prog = make_program(sl_name, sl.sample(rng, backend), backend)
                         code = emit_slice(prog, cfg)
                         ast.parse(code)
+                        if sl_name == "special":
+                            # Verify PLAN literal (containing inf/nan) evaluates cleanly without NameError
+                            ns = {}
+                            for ln in code.splitlines():
+                                if ln.startswith(("inf, nan =", "PLAN =")):
+                                    exec(ln, ns)
+                            self.assertIn("PLAN", ns)
 
     def test_pillar4_discounted_bandit_quarantine_decay_and_antistarvation(self):
         cal = NoveltyCalibrator()
