@@ -1,5 +1,7 @@
 # TileFuzz
 
+English | [简体中文](README_CN.md)
+
 **TileFuzz** is a feature-slice compiler fuzzer for GPU tile DSLs — supporting **TileLang**, **Triton**, and **cuTile** (`cuda.tile`) within a unified architecture.
 
 ## Core Design
