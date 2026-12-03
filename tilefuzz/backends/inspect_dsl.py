@@ -43,6 +43,56 @@ def declared_parameters(module: str, function: str):
 
 
 @functools.lru_cache(maxsize=None)
+def declared_triton_cuda_options():
+    """Field names of CUDAOptions in installed Triton, or None."""
+    spec = importlib.util.find_spec("triton")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    path = Path(next(iter(spec.submodule_search_locations))) / "backends" / "nvidia" / "compiler.py"
+    try:
+        tree = ast.parse(path.read_text())
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "CUDAOptions":
+            fields = set()
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    fields.add(item.target.id)
+                elif isinstance(item, ast.Assign):
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            fields.add(t.id)
+            return frozenset(fields)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def declared_cutile_options():
+    """Field names of CompilerOptions in installed cuda.tile, or None."""
+    try:
+        spec = importlib.util.find_spec("cuda.tile")
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    path = Path(next(iter(spec.submodule_search_locations))) / "_compiler_options.py"
+    try:
+        tree = ast.parse(path.read_text())
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "CompilerOptions":
+            fields = {
+                item.target.id
+                for item in node.body
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+            }
+            return frozenset(fields)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
 def triton_block_pointers_available() -> bool:
     """True unless installed Triton removed make_block_ptr (Triton 3.9+ raises NotImplementedError)."""
     spec = importlib.util.find_spec("triton")

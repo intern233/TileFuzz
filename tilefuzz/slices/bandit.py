@@ -1,19 +1,19 @@
-"""Cost-aware Bayesian discovery-rate bandit for adaptive slice scheduling.
+"""Non-stationary discounted Bayesian discovery-rate bandit for adaptive fuzzing.
 
-Replaces hand-tuned scheduling weights (epsilon, warmup, mutate_prob, target_prob,
-and alpha/beta proxy weights) with a single statistical objective: expected novel
-bug species discovered per GPU-second.
+Optimizes expected novel bug species per GPU-second across four hierarchical
+decision levels (slice, generation strategy, target architecture, and compiler
+stress transform):
 
-Three components:
-1. Good-Turing unseen probability for both bug species and dense proxy features
-   (lowering features / knob-pair cells), naturally decaying depleted arms to 0.
-2. Empirical calibration of P(novel bug | novel proxy, mode) and
-   P(novel bug | repeat proxy, mode) via the Law of Total Probability, placing
-   zero-bug arms on the same probability scale as bug-producing arms without
-   arbitrary proxy weights.
-3. Empirical-Bayes Beta posterior + cost-aware Thompson Sampling (p_tilde / sec),
-   automatically balancing exploration of under-sampled arms and exploitation of
-   fast, high-yield arms.
+1. Non-stationary discounted discovery tracking (gamma=0.99): reacts rapidly to
+   newly struck bug veins and decays depleted arms smoothly even when core
+   quarantine prevents old singleton bugs from repeating.
+2. Empirical mode-mixture calibration (Law of Total Probability): estimates
+   P(novel bug | novel proxy, mode) separately for 'exec' vs 'compile_only'
+   modes with shrinkage toward the global rate, and weights each arm by its
+   true empirical exec/compile_only mixture.
+3. Idle-age posterior variance restoration (gamma_idle=0.9985): widens the Beta
+   posterior of unvisited arms as global steps advance, guaranteeing strictly
+   positive exploration probability (zero starvation) without a fixed epsilon.
 """
 from collections import Counter
 import random
@@ -134,14 +134,19 @@ class NoveltyCalibrator:
 
 
 class ArmStats:
-    """Good-Turing species counts and moving-average runtime for one bandit arm."""
+    """Discounted discovery counts, mode mixture, and runtime for one bandit arm."""
 
     def __init__(self):
         self.tests = 0
+        self.exec_tests = 0
         self.seconds = 0.0
         self.bug_species = Counter()
         self.proxy_species = Counter()
         self.proxy_total = 0
+        # Non-stationary discounted statistics (immune to quarantined singleton lock-in).
+        self.disc_n = 0.0
+        self.disc_bugs = 0.0
+        self.last_step = 0
 
     def bug_singletons(self) -> int:
         return sum(1 for c in self.bug_species.values() if c == 1)
@@ -157,80 +162,124 @@ class ArmStats:
             return 0.0
         return self.proxy_singletons() / self.proxy_total
 
-    def observe(self, seconds: float, bug_species_id=None, proxy_features=None) -> None:
+    def exec_share(self) -> float:
+        """Empirical share of executable (non-compile-only) tests in this arm."""
+        return (self.exec_tests + 1.0) / (self.tests + 2.0)
+
+    def observe(
+        self,
+        seconds: float,
+        bug_species_id=None,
+        proxy_features=None,
+        mode: str = "exec",
+        step: int = 0,
+        gamma: float = 0.99,
+    ) -> None:
         self.tests += 1
+        if mode == "exec":
+            self.exec_tests += 1
         sec = max(0.0, float(seconds))
         self.seconds = sec if self.tests == 1 else 0.9 * self.seconds + 0.1 * sec
+        novel_bug = False
         if bug_species_id:
+            novel_bug = bug_species_id not in self.bug_species
             self.bug_species[bug_species_id] += 1
         if proxy_features:
             self.proxy_species.update(proxy_features)
             self.proxy_total += len(proxy_features)
+        self.disc_n = gamma * self.disc_n + 1.0
+        self.disc_bugs = gamma * self.disc_bugs + (1.0 if novel_bug else 0.0)
+        self.last_step = max(self.last_step, int(step))
 
     def snapshot(self) -> dict:
         return {
             "tests": self.tests,
+            "exec_tests": self.exec_tests,
             "seconds": self.seconds,
             "bug_species": dict(self.bug_species),
             "proxy_species": dict(self.proxy_species),
             "proxy_total": self.proxy_total,
+            "disc_n": self.disc_n,
+            "disc_bugs": self.disc_bugs,
+            "last_step": self.last_step,
         }
 
     @classmethod
     def restore(cls, data: dict) -> "ArmStats":
         arm = cls()
         arm.tests = int(data.get("tests", 0))
+        arm.exec_tests = int(data.get("exec_tests", arm.tests))
         arm.seconds = float(data.get("seconds", 0.0))
         arm.bug_species = Counter(data.get("bug_species", {}))
         arm.proxy_species = Counter(data.get("proxy_species", {}))
         arm.proxy_total = int(data.get("proxy_total", sum(arm.proxy_species.values())))
+        arm.disc_n = float(data.get("disc_n", arm.tests))
+        arm.disc_bugs = float(data.get("disc_bugs", arm.bug_singletons()))
+        arm.last_step = int(data.get("last_step", 0))
         return arm
 
 
 class DiscoveryBandit:
-    """Cost-aware Thompson Sampling bandit over a set of discrete arms."""
+    """Cost-aware discounted Thompson Sampling bandit with idle anti-starvation."""
 
-    def __init__(self, arms=(), m0: float = 2.0, min_seconds: float = 0.2):
+    def __init__(
+        self,
+        arms=(),
+        m0: float = 2.0,
+        min_seconds: float = 0.2,
+        gamma: float = 0.99,
+        idle_gamma: float = 0.9985,
+    ):
         self.arms = {name: ArmStats() for name in arms}
         self.m0 = float(m0)
         self.min_seconds = float(min_seconds)
+        self.gamma = float(gamma)
+        self.idle_gamma = float(idle_gamma)
+        self.step = 0
 
     def _default_seconds(self) -> float:
         observed = [a.seconds for a in self.arms.values() if a.tests > 0 and a.seconds > 0]
         return sum(observed) / len(observed) if observed else 1.0
 
-    def expected_rate(self, name: str, mode: str, calibrator: NoveltyCalibrator) -> float:
-        """Posterior mean discovery rate per second (for reporting and diagnostics)."""
-        arm = self.arms.setdefault(name, ArmStats())
-        n = arm.tests
-        u_proxy = arm.unseen_proxy()
-        cost = max(arm.seconds if arm.tests > 0 and arm.seconds > 0 else self._default_seconds(), self.min_seconds)
-        if not calibrator.has_bug_signal():
-            eff = n * u_proxy
-            mean_p = (eff + 1.0) / (n + 2.0)
-        else:
-            q1, q0 = calibrator.q1_q0(mode)
-            p_pred = q1 * u_proxy + q0 * (1.0 - u_proxy)
-            f1_bug = min(n, arm.bug_singletons())
-            mean_p = (f1_bug + self.m0 * p_pred) / (n + self.m0)
-        return mean_p / cost
+    def _prior_bug_prob(self, arm: ArmStats, mode, calibrator: NoveltyCalibrator, u_proxy: float) -> float:
+        """Expected novel-bug prior via Law of Total Probability (exact mode or arm mixture)."""
+        if mode == "mix":
+            q1_e, q0_e = calibrator.q1_q0("exec")
+            q1_c, q0_c = calibrator.q1_q0("compile_only")
+            pe = q1_e * u_proxy + q0_e * (1.0 - u_proxy)
+            pc = q1_c * u_proxy + q0_c * (1.0 - u_proxy)
+            w = arm.exec_share()
+            return w * pe + (1.0 - w) * pc
+        q1, q0 = calibrator.q1_q0(mode)
+        return q1 * u_proxy + q0 * (1.0 - u_proxy)
 
-    def sample_rate(self, name: str, mode: str, calibrator: NoveltyCalibrator, rng=random) -> float:
-        """Draw one Thompson-sampled discovery rate per second for arm `name`."""
+    def _posterior_params(self, name: str, mode, calibrator: NoveltyCalibrator):
         arm = self.arms.setdefault(name, ArmStats())
-        n = arm.tests
         u_proxy = arm.unseen_proxy()
         cost = max(arm.seconds if arm.tests > 0 and arm.seconds > 0 else self._default_seconds(), self.min_seconds)
+        # Idle-age uncertainty inflation: unvisited arms gradually recover variance -> zero starvation.
+        idle = max(0, self.step - arm.last_step) if arm.tests > 0 else 0
+        idle_w = self.idle_gamma**idle if idle > 0 else 1.0
+        n_eff = arm.disc_n * idle_w
         if not calibrator.has_bug_signal():
-            eff = n * u_proxy
-            alpha = max(1e-3, eff + 1.0)
-            beta = max(1e-3, max(0.0, n - eff) + 1.0)
+            eff_s = n_eff * u_proxy
+            alpha = max(1e-3, eff_s + 1.0)
+            beta = max(1e-3, max(0.0, n_eff - eff_s) + 1.0)
         else:
-            q1, q0 = calibrator.q1_q0(mode)
-            p_pred = q1 * u_proxy + q0 * (1.0 - u_proxy)
-            f1_bug = min(n, arm.bug_singletons())
-            alpha = max(1e-3, f1_bug + self.m0 * p_pred)
-            beta = max(1e-3, max(0.0, n - f1_bug) + self.m0 * (1.0 - p_pred))
+            p_pred = self._prior_bug_prob(arm, mode, calibrator, u_proxy)
+            s_eff = min(n_eff, arm.disc_bugs * idle_w)
+            alpha = max(1e-3, s_eff + self.m0 * p_pred)
+            beta = max(1e-3, max(0.0, n_eff - s_eff) + self.m0 * (1.0 - p_pred))
+        return alpha, beta, cost
+
+    def expected_rate(self, name: str, mode, calibrator: NoveltyCalibrator) -> float:
+        """Posterior mean discovery rate per second (for reporting and diagnostics)."""
+        alpha, beta, cost = self._posterior_params(name, mode, calibrator)
+        return (alpha / (alpha + beta)) / cost
+
+    def sample_rate(self, name: str, mode, calibrator: NoveltyCalibrator, rng=random) -> float:
+        """Draw one Thompson-sampled discovery rate per second for arm `name`."""
+        alpha, beta, cost = self._posterior_params(name, mode, calibrator)
         return rng.betavariate(alpha, beta) / cost
 
     def choose(self, eligible, mode_of, calibrator: NoveltyCalibrator, rng=random) -> str:
@@ -248,8 +297,18 @@ class DiscoveryBandit:
                 best_arm, best_score = name, score
         return best_arm
 
-    def observe(self, name: str, seconds: float, bug_species_id=None, proxy_features=None) -> None:
-        self.arms.setdefault(name, ArmStats()).observe(seconds, bug_species_id, proxy_features)
+    def observe(
+        self,
+        name: str,
+        seconds: float,
+        bug_species_id=None,
+        proxy_features=None,
+        mode: str = "exec",
+    ) -> None:
+        self.step += 1
+        self.arms.setdefault(name, ArmStats()).observe(
+            seconds, bug_species_id, proxy_features, mode=mode, step=self.step, gamma=self.gamma
+        )
 
     def stats(self, mode_of, calibrator: NoveltyCalibrator) -> dict:
         out = {}
@@ -259,7 +318,7 @@ class DiscoveryBandit:
                 "tests": arm.tests,
                 "mean_seconds": round(arm.seconds, 2),
                 "bug_species": len(arm.bug_species),
-                "bug_singletons": arm.bug_singletons(),
+                "disc_bugs": round(arm.disc_bugs, 3),
                 "unseen_proxy": round(arm.unseen_proxy(), 4),
                 "expected_rate": round(self.expected_rate(name, mode, calibrator), 5),
             }
@@ -269,12 +328,21 @@ class DiscoveryBandit:
         return {
             "m0": self.m0,
             "min_seconds": self.min_seconds,
+            "gamma": self.gamma,
+            "idle_gamma": self.idle_gamma,
+            "step": self.step,
             "arms": {name: arm.snapshot() for name, arm in self.arms.items()},
         }
 
     @classmethod
     def restore(cls, data: dict) -> "DiscoveryBandit":
-        bandit = cls(m0=data.get("m0", 2.0), min_seconds=data.get("min_seconds", 0.2))
+        bandit = cls(
+            m0=data.get("m0", 2.0),
+            min_seconds=data.get("min_seconds", 0.2),
+            gamma=data.get("gamma", 0.99),
+            idle_gamma=data.get("idle_gamma", 0.9985),
+        )
+        bandit.step = int(data.get("step", 0))
         for name, arm_data in (data.get("arms") or {}).items():
             bandit.arms[name] = ArmStats.restore(arm_data)
         return bandit

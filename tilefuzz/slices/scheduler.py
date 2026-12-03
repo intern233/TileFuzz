@@ -1,14 +1,16 @@
-"""Adaptive scheduling over feature slices, generation strategies, and targets.
+"""Adaptive scheduling over feature slices, strategies, targets, and compiler stress modes.
 
 Supports three scheduler modes:
 - 'stads' (default): Good-Turing / STADS expected discovery per second across
   slices (Böhme, TOSEM'18), AETG greedy pairwise knob selection within a slice
   (Cohen et al., TSE'97), Zest/FairFuzz rarity-weighted lowering-seed mutation,
   and known-core / known-mechanism quarantine.
-- 'bayesian': Cost-aware Bayesian discovery-rate Thompson Sampling
+- 'bayesian': Non-stationary discounted Bayesian discovery-rate Thompson Sampling
   (tilefuzz.slices.bandit) unifying slice selection, generation strategy
-  ({aetg, mutate_seed, mutate_interesting}), and target selection under one
-  statistical metric: expected novel bug species per GPU-second.
+  ({aetg, mutate_seed, mutate_interesting, crossover}), target selection, and
+  compiler-stress regime ({default, opt_bundle, emi, emi_and_opt}) under expected
+  novel bug species per GPU-second, with inverse-frequency pair + 3-way core-triple
+  novelty candidate scoring and idle-age anti-starvation.
 - 'uniform': Uniform random slice and knob sampling baseline for ablation.
 """
 from collections import Counter
@@ -30,7 +32,15 @@ from .base import (
 )
 
 SCHEDULER_MODES = ("stads", "bayesian", "uniform")
-STRATEGIES = ("aetg", "mutate_seed", "mutate_interesting")
+STRATEGIES = ("aetg", "mutate_seed", "mutate_interesting", "crossover")
+TRANSFORMS = ("default", "opt_bundle", "emi", "emi_and_opt")
+
+# High-impact core and compiler-stress knobs used for 3-way interaction novelty.
+_TRIPLE_KNOBS = frozenset((
+    "cfg_target", "cfg_pass", "cfg_pass2", "cfg_opt_extra", "cfg_emi", "cfg_pdl",
+    "cfg_amd", "cfg_worker_warps", "dt", "in_dt", "out_dt", "mma_dt", "acc",
+    "op", "kind", "fn", "layout", "regime", "mode", "case", "loop", "stage",
+))
 
 
 def pairs(params):
@@ -38,25 +48,63 @@ def pairs(params):
     return {f"{a}={x}&{b}={y}" for (a, x), (b, y) in itertools.combinations(items, 2)}
 
 
+def core_triples(params):
+    """3-way interaction tuples over high-impact semantic + compiler-stress knobs."""
+    items = sorted((k, str(v)) for k, v in params.items() if k in _TRIPLE_KNOBS)[:10]
+    if len(items) < 3:
+        return set()
+    return {
+        f"{a}={x}&{b}={y}&{c}={z}"
+        for (a, x), (b, y), (c, z) in itertools.combinations(items, 3)
+    }
+
+
+def _classify_transform(params) -> str:
+    """Identify which compiler-stress transform regime produced `params`."""
+    has_emi = params.get("cfg_emi", "none") != "none"
+    has_opt = (
+        params.get("cfg_pass", "none") != "none"
+        or params.get("cfg_pass2", "none") != "none"
+        or params.get("cfg_opt_extra", "none") != "none"
+        or params.get("cfg_maxnreg", 0) != 0
+        or params.get("cfg_fusion", 1) == 0
+        or params.get("cfg_stages", 0) != 0
+        or params.get("cfg_ftz", 1) == 0
+        or params.get("cfg_amd", "none") != "none"
+        or params.get("cfg_pdl", "none") != "none"
+        or params.get("cfg_occupancy", 0) != 0
+        or params.get("cfg_ctas", 1) > 1
+        or params.get("cfg_worker_warps", 0) != 0
+        or params.get("cfg_static", 0) != 0
+    )
+    if has_emi and has_opt:
+        return "emi_and_opt"
+    if has_emi:
+        return "emi"
+    if has_opt:
+        return "opt_bundle"
+    return "default"
+
+
 class SliceState:
     def __init__(self):
         self.tests = 0
         self.passed = 0
         self.rejected = 0
-        self.covered = set()      # pair cells seen at least once
-        self.single = set()       # pair cells seen in exactly one test
-        self.buckets = Counter()  # non-noise failure buckets of this slice
-        # Failure species for discovery estimation: either a bucket or, for a
-        # known mechanism, 'mechanism:<id>' so duplicate buckets count as one.
-        self.species = Counter()
-        self.noise = Counter()    # noise roots (unsupported_feature, resources, ...)
-        self.interesting = []     # params dicts worth mutating, newest last
-        self.seconds = 0.0        # moving average test time
-        self.cells_per_test = 0   # knob-pair cells of one program
-        self.cores = []           # [core dict, bucket, root cause] from reduced failures
+        self.covered = set()       # pair cells seen at least once
+        self.single = set()        # pair cells seen in exactly one test
+        self.pair_counts = Counter()    # pair cell -> observation count (anti-redundancy)
+        self.triple_counts = Counter()  # 3-way core triple -> observation count
+        self.buckets = Counter()   # non-noise failure buckets of this slice
+        self.species = Counter()   # deduplicated bug species ('mechanism:<id>' or bucket)
+        self.noise = Counter()     # noise roots
+        self.interesting = []      # params dicts worth mutating, newest last
+        self.seconds = 0.0         # moving average test time
+        self.cells_per_test = 0    # knob-pair cells of one program
+        self.cores = []            # [core dict, bucket, root cause] from reduced failures
         self.lowering = Counter()  # lowering feature -> tests that showed it
-        self.lowered = 0          # tests that reported lowering features
-        self.seeds = []           # [params, novel lowering features] of passing programs
+        self.lowered = 0           # tests that reported lowering features
+        self.seeds = []            # [params, novel lowering features] of passing programs
 
     def discovery(self, cell_weight, lowering_weight=0.0):
         bugs = sum(1 for c in self.species.values() if c == 1)
@@ -70,6 +118,14 @@ class SliceState:
     def rarity(self, seed):
         return 1.0 / min(self.lowering[f] or 1 for f in seed[1])
 
+    def novelty_score(self, params) -> float:
+        """Inverse-frequency information gain over 2-way pairs + 3-way core triples."""
+        pc = self.pair_counts
+        tc = self.triple_counts
+        p_gain = sum(1.0 / (1.0 + pc.get(cell, 0)) for cell in pairs(params))
+        t_gain = sum(1.0 / (1.0 + tc.get(tri, 0)) for tri in core_triples(params))
+        return p_gain + 1.5 * t_gain
+
     def snapshot(self):
         return {
             "tests": self.tests,
@@ -77,6 +133,8 @@ class SliceState:
             "rejected": self.rejected,
             "covered": sorted(self.covered),
             "single": sorted(self.single),
+            "pair_counts": dict(self.pair_counts),
+            "triple_counts": dict(self.triple_counts),
             "buckets": dict(self.buckets),
             "species": dict(self.species),
             "noise": dict(self.noise),
@@ -94,6 +152,11 @@ class SliceState:
         state = cls()
         state.tests, state.passed, state.rejected = data["tests"], data["passed"], data["rejected"]
         state.covered, state.single = set(data["covered"]), set(data["single"])
+        if "pair_counts" in data:
+            state.pair_counts = Counter(data["pair_counts"])
+        else:
+            state.pair_counts = Counter({c: (1 if c in state.single else 2) for c in state.covered})
+        state.triple_counts = Counter(data.get("triple_counts", {}))
         state.buckets, state.noise = Counter(data["buckets"]), Counter(data["noise"])
         state.species = Counter(data.get("species", data["buckets"]))
         state.interesting, state.seconds = list(data["interesting"]), float(data["seconds"])
@@ -105,12 +168,10 @@ class SliceState:
         return state
 
 
-# Knobs a fixed-structure ablation still varies: shapes, tails, extents,
-# launch configurations, and compiler options. Everything else is structure.
 SHAPE_KNOBS = frozenset((
     "shape", "tail", "dynamic", "batch", "m", "n", "k", "kloop", "bm", "bn", "bk", "gm", "gn",
-    "gk", "sq", "sk", "d", "qtail", "ktail", "rows", "block", "blocks", "slots", "trips",
-    "row_extent", "col_extent", "row_pad", "tile", "grid", "origin",
+    "gk", "sq", "sk", "d", "qtail", "ktail", "rows", "cols", "block", "blocks", "slots", "trips",
+    "row_extent", "col_extent", "row_pad", "tile", "grid", "origin", "pad", "step", "axis_flip", "dyn_stride",
 ))
 CONFIGURATION_KNOBS = frozenset((
     "warps", "warps2", "threads", "threads2", "pair", "stages", "opt", "opt2", "lat",
@@ -145,6 +206,31 @@ def _apply_target(params, space, target, rng):
             params["cfg_amd"] = rng.choice(space["cfg_amd"])
         if "cfg_pdl" in space and target in PDL_TARGETS and rng.random() >= DEFAULT_CONFIG_PROB:
             params["cfg_pdl"] = rng.choice(space["cfg_pdl"])
+    drop_inert_configs(params)
+    return params
+
+
+def _apply_transform(params, space, transform: str, rng):
+    """Apply bandit-selected compiler-stress regime ('default', 'opt_bundle', 'emi', 'emi_and_opt')."""
+    opt_knobs = [k for k in CONFIG_KNOBS if k in space and k != "cfg_emi"]
+    if transform in ("default", "emi"):
+        for k in opt_knobs:
+            params[k] = space[k][0]
+    else:
+        # Activate 1-2 non-default compiler options (pairwise flag interaction).
+        non_default_pool = [k for k in opt_knobs if len(space[k]) > 1]
+        if non_default_pool:
+            for k in rng.sample(non_default_pool, k=min(len(non_default_pool), rng.choice((1, 2)))):
+                params[k] = rng.choice(space[k][1:])
+            # For TileLang, encourage true 2-pass bundles half the time when cfg_pass is set.
+            if "cfg_pass2" in space and params.get("cfg_pass", "none") != "none" and len(space["cfg_pass2"]) > 1:
+                if rng.random() < 0.6:
+                    params["cfg_pass2"] = rng.choice(space["cfg_pass2"][1:])
+    if "cfg_emi" in space:
+        if transform in ("emi", "emi_and_opt") and len(space["cfg_emi"]) > 1:
+            params["cfg_emi"] = rng.choice(space["cfg_emi"][1:])
+        else:
+            params["cfg_emi"] = "none"
     drop_inert_configs(params)
     return params
 
@@ -192,17 +278,18 @@ class SliceScheduler:
         self.states = {name: SliceState() for name in self.names}
         self.choices = Counter()
 
-        # Bayesian discovery-rate bandits (used when scheduler_mode == 'bayesian').
+        # Hierarchical discounted Bayesian bandits (active when scheduler_mode == 'bayesian').
         self.calibrator = NoveltyCalibrator()
         self.slice_bandit = DiscoveryBandit(self.names)
         self.strategy_bandit = DiscoveryBandit(STRATEGIES)
         self.target_bandit = DiscoveryBandit(TARGETS.get(backend, ("native",)))
-        self._last_decision = None  # (slice_name, strategy, target)
+        self.transform_bandit = DiscoveryBandit(TRANSFORMS)
+        self._last_decision = None  # (slice_name, strategy, target, transform)
 
     # ---- selection ----------------------------------------------------------
     def estimate(self, name):
         if self.scheduler_mode == "bayesian":
-            return self.slice_bandit.expected_rate(name, "exec", self.calibrator)
+            return self.slice_bandit.expected_rate(name, "mix", self.calibrator)
         state = self.states[name]
         return state.discovery(self.cell_weight, self.lowering_weight) / max(state.seconds, 0.5)
 
@@ -210,7 +297,7 @@ class SliceScheduler:
         if self.scheduler_mode == "uniform":
             return rng.choice(self.names)
         if self.scheduler_mode == "bayesian":
-            return self.slice_bandit.choose(self.names, "exec", self.calibrator, rng)
+            return self.slice_bandit.choose(self.names, "mix", self.calibrator, rng)
         if rng.random() < self.epsilon:
             return rng.choice(self.names)
         cold = [name for name in self.names if self.states[name].tests < self.warmup]
@@ -253,10 +340,14 @@ class SliceScheduler:
 
         name = self.choose_slice(rng)
         self.choices[name] += 1
-        self._last_decision = (name, "aetg", "native")
         params = self._with_structure(name, SLICES[name].sample(rng, self.backend), rng)
         program = make_program(name, params, self.backend)
-        self._last_decision = (name, "aetg", program.params.get("cfg_target", "native"))
+        self._last_decision = (
+            name,
+            "aetg",
+            program.params.get("cfg_target", "native"),
+            _classify_transform(program.params),
+        )
         return program
 
     def _choose_strategy(self, state, rng):
@@ -268,36 +359,66 @@ class SliceScheduler:
                 eligible.append("mutate_seed")
             if state.interesting:
                 eligible.append("mutate_interesting")
-            return self.strategy_bandit.choose(eligible, "exec", self.calibrator, rng)
+            if len(state.seeds) + len(state.interesting) >= 2:
+                eligible.append("crossover")
+            return self.strategy_bandit.choose(eligible, "mix", self.calibrator, rng)
         if (state.interesting or state.seeds) and rng.random() < self.mutate_prob:
             if state.seeds and (not state.interesting or rng.random() < 0.5):
                 return "mutate_seed"
             return "mutate_interesting"
         return "aetg"
 
-    def _mutate(self, name, slice_, state, strategy, space, free, rng, accept):
+    def _pick_parent(self, state, rng, prefer_seed=True):
+        if prefer_seed and state.seeds:
+            return dict(rng.choices(state.seeds, weights=[state.rarity(s) for s in state.seeds], k=1)[0][0])
+        if state.interesting:
+            return dict(rng.choice(state.interesting[-16:]))
+        if state.seeds:
+            return dict(rng.choices(state.seeds, weights=[state.rarity(s) for s in state.seeds], k=1)[0][0])
+        return None
+
+    def _mutate(self, name, slice_, state, strategy, space, free, rng, accept, transform=None):
         from . import make_program
 
         mutable = sorted(k for k in space if free is None or k in free)
         if not mutable:
             return None
-        for _ in range(4):
-            if strategy == "mutate_seed" and state.seeds:
-                seed = rng.choices(state.seeds, weights=[state.rarity(s) for s in state.seeds], k=1)[0]
-                base = dict(seed[0])
-            elif state.interesting:
-                base = dict(rng.choice(state.interesting[-16:]))
+        best, best_score = None, -1.0
+        draws = 6 if self.scheduler_mode == "bayesian" else 4
+        for _ in range(draws):
+            if strategy == "crossover":
+                p1 = self._pick_parent(state, rng, prefer_seed=True)
+                p2 = self._pick_parent(state, rng, prefer_seed=False)
+                if p1 is None or p2 is None:
+                    return None
+                base = dict(p1)
+                # Splice compiler/config/launch knobs from parent 2 onto parent 1's structure.
+                for knob in mutable:
+                    if knob in CONFIGURATION_KNOBS or knob in CONFIG_KNOBS or knob.startswith("cfg_"):
+                        if knob in p2 and rng.random() < 0.7:
+                            base[knob] = p2[knob]
+                # Plus 1 local semantic/config tweak to keep novelty high.
+                tweak = rng.choice(mutable)
+                base[tweak] = rng.choice(space[tweak])
             else:
-                return None
-            for knob in rng.sample(mutable, k=min(len(mutable), rng.choice((1, 1, 2)))):
-                base[knob] = rng.choice(space[knob])
+                base = self._pick_parent(state, rng, prefer_seed=(strategy == "mutate_seed"))
+                if base is None:
+                    return None
+                for knob in rng.sample(mutable, k=min(len(mutable), rng.choice((1, 1, 2)))):
+                    base[knob] = rng.choice(space[knob])
+            if transform is not None:
+                _apply_transform(base, space, transform, rng)
             program = make_program(name, self._with_structure(name, base, rng, keep=True), self.backend)
             if accept is not None and not accept(program):
                 continue
             if self.adaptive and self.known(program, rng):
                 continue
-            return program
-        return None
+            if self.scheduler_mode != "bayesian":
+                return program
+            score = state.novelty_score(program.params)
+            if score > best_score:
+                best, best_score = program, score
+        return best
 
     def next(self, rng=random, accept=None):
         """Return the next legalized SliceProgram, or None if all candidates were filtered."""
@@ -310,13 +431,24 @@ class SliceScheduler:
         free = variable_knobs(slice_, self.backend, self.structure_dtypes) if self.structure_count else None
         strategy = self._choose_strategy(state, rng)
 
-        if strategy in ("mutate_seed", "mutate_interesting"):
-            program = self._mutate(name, slice_, state, strategy, space, free, rng, accept)
+        transform = None
+        if self.scheduler_mode == "bayesian":
+            eligible_t = ["default", "opt_bundle"]
+            if "cfg_emi" in space and len(space["cfg_emi"]) > 1:
+                eligible_t.extend(["emi", "emi_and_opt"])
+            transform = self.transform_bandit.choose(eligible_t, "mix", self.calibrator, rng)
+
+        if strategy in ("mutate_seed", "mutate_interesting", "crossover"):
+            program = self._mutate(name, slice_, state, strategy, space, free, rng, accept, transform=transform)
             if program is not None:
                 self.choices[name] += 1
-                self._last_decision = (name, strategy, program.params.get("cfg_target", "native"))
+                self._last_decision = (
+                    name,
+                    strategy,
+                    program.params.get("cfg_target", "native"),
+                    _classify_transform(program.params),
+                )
                 return program
-            # All mutation redraws were filtered: fall through to fresh sampling.
             strategy = "aetg"
 
         target = None
@@ -328,24 +460,36 @@ class SliceScheduler:
                 rng,
             )
 
-        best, best_score = None, -1
+        best, best_score = None, -1.0
         for _ in range(self.candidates):
             sampled = slice_.sample(rng, self.backend)
             if target is not None:
                 _apply_target(sampled, space, target, rng)
+            if transform is not None:
+                _apply_transform(sampled, space, transform, rng)
             program = make_program(name, self._with_structure(name, sampled, rng), self.backend)
             if accept is not None and not accept(program):
                 continue
             if self.adaptive and self.known(program, rng):
                 continue
-            score = len(pairs(program.params) - state.covered) if self.adaptive else 0
+            if self.scheduler_mode == "bayesian":
+                score = state.novelty_score(program.params)
+            elif self.adaptive:
+                score = float(len(pairs(program.params) - state.covered))
+            else:
+                score = 0.0
             if score > best_score:
                 best, best_score = program, score
             if not self.adaptive:
                 break
         if best is not None:
             self.choices[name] += 1
-            self._last_decision = (name, "aetg", best.params.get("cfg_target", "native"))
+            self._last_decision = (
+                name,
+                "aetg",
+                best.params.get("cfg_target", "native"),
+                _classify_transform(best.params),
+            )
         return best
 
     def known(self, program, rng=random):
@@ -408,11 +552,15 @@ class SliceScheduler:
         state.tests += 1
         state.seconds = seconds if state.tests == 1 else 0.9 * state.seconds + 0.1 * seconds
         cells = pairs(program.params)
+        triples = core_triples(program.params)
         state.cells_per_test = max(state.cells_per_test, len(cells))
         fresh = cells - state.covered
+        fresh_triples = {t for t in triples if t not in state.triple_counts}
         state.single -= cells - fresh
         state.single |= fresh
         state.covered |= fresh
+        state.pair_counts.update(cells)
+        state.triple_counts.update(triples)
         novel_bucket = False
         species_id = None
         novel_species = False
@@ -427,21 +575,22 @@ class SliceScheduler:
             species_id = "mechanism:" + mechanism if mechanism else bucket
             novel_species = species_id not in state.species
             state.species[species_id] += 1
-        if mechanism is None and (novel_bucket or len(fresh) >= 8):
+        if mechanism is None and (novel_bucket or len(fresh) >= 8 or len(fresh_triples) >= 12):
             state.interesting.append(dict(program.params))
             del state.interesting[: -self.interesting_max]
 
-        # Update Bayesian discovery bandits when active.
         if self.scheduler_mode == "bayesian":
             last = self._last_decision
             strategy = last[1] if last and last[0] == program.slice else "aetg"
             target = program.params.get("cfg_target", "native")
+            transform = _classify_transform(program.params)
             mode = target_mode(target, self.backend)
             proxy_features = lowering if lowering else path_features(program)
-            self.calibrator.observe(mode, bool(fresh_lowering) or bool(fresh), novel_species)
-            self.slice_bandit.observe(program.slice, seconds, species_id, proxy_features)
-            self.strategy_bandit.observe(strategy, seconds, species_id, proxy_features)
-            self.target_bandit.observe(target, seconds, species_id, proxy_features)
+            self.calibrator.observe(mode, bool(fresh_lowering) or bool(fresh) or bool(fresh_triples), novel_species)
+            self.slice_bandit.observe(program.slice, seconds, species_id, proxy_features, mode=mode)
+            self.strategy_bandit.observe(strategy, seconds, species_id, proxy_features, mode=mode)
+            self.target_bandit.observe(target, seconds, species_id, proxy_features, mode=mode)
+            self.transform_bandit.observe(transform, seconds, species_id, proxy_features, mode=mode)
         self._last_decision = None
         return novel_bucket or bool(fresh) or bool(fresh_lowering)
 
@@ -470,6 +619,7 @@ class SliceScheduler:
                 "bug_species": species(s.buckets, samples=s.tests),
                 "pair_cells_covered": len(s.covered),
                 "pair_cells_single": len(s.single),
+                "core_triples_covered": len(s.triple_counts),
                 "lowering_features": len(s.lowering),
                 "lowering_single": s.lowering_single(),
                 "lowering_tests": s.lowered,
@@ -486,13 +636,14 @@ class SliceScheduler:
         }
 
     def bandit_stats(self):
-        """Bayesian scheduler summary (calibrator q1/q0 and strategy/target arms)."""
+        """Bayesian scheduler summary across all 4 hierarchical bandit levels."""
         if self.scheduler_mode != "bayesian":
             return None
         return {
             "calibrator": self.calibrator.summary(),
-            "strategies": self.strategy_bandit.stats("exec", self.calibrator),
+            "strategies": self.strategy_bandit.stats("mix", self.calibrator),
             "targets": self.target_bandit.stats(lambda t: target_mode(t, self.backend), self.calibrator),
+            "transforms": self.transform_bandit.stats("mix", self.calibrator),
         }
 
     def lowering_stats(self):
@@ -525,6 +676,7 @@ class SliceScheduler:
                 "slices": self.slice_bandit.snapshot(),
                 "strategies": self.strategy_bandit.snapshot(),
                 "targets": self.target_bandit.snapshot(),
+                "transforms": self.transform_bandit.snapshot(),
             }
         return data
 
@@ -545,3 +697,5 @@ class SliceScheduler:
             self.slice_bandit = DiscoveryBandit.restore(bandits.get("slices", {}))
             self.strategy_bandit = DiscoveryBandit.restore(bandits.get("strategies", {}))
             self.target_bandit = DiscoveryBandit.restore(bandits.get("targets", {}))
+            if "transforms" in bandits:
+                self.transform_bandit = DiscoveryBandit.restore(bandits["transforms"])

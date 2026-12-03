@@ -4,8 +4,18 @@ import math
 
 from .chain import backend_ops, cutile_step, legalize_steps, triton_step, tilelang_step
 from .dtypes import DTYPES, STORAGE, value_regimes
-from tilefuzz.backends.inspect_dsl import declared_pass_keys
-
+from .emi import EMI_MODES
+from .optspace import (
+    BLACKWELL_ONLY_TRITON_OPTS,
+    BLACKWELL_TARGETS,
+    HOPPER_ONLY_TILELANG_PASSES,
+    HOPPER_ONLY_TRITON_OPTS,
+    cutile_worker_warps_space,
+    merge_tilelang_passes,
+    tilelang_pass_catalog,
+    tilelang_passes_conflict,
+    triton_extra_catalog,
+)
 from .runtime import CUTILE_IMPORT, SOURCES, _SLICE_AMD, _SLICE_TARGETS
 
 GUARD = 64  # guard elements on each side of every output allocation
@@ -21,48 +31,20 @@ GUARD = 64  # guard elements on each side of every output allocation
 # configuration exposes miscompilations that the default never reaches.
 TRITON_CONFIGS = {'cfg_maxnreg': (0, 32, 64, 128), 'cfg_fusion': (1, 0), 'cfg_stages': (0, 1, 2, 4),
                   'cfg_ftz': (1, 0)}
-# Triton's grid dependency control (tl.extra.cuda.gdc_wait and
-# gdc_launch_dependents, pdl_rewrite as cuTile's cfg_pdl). Triton lowers them
-# for sm_90 and newer only; on older targets LLVM aborts the process ("Cannot
-# select: intrinsic %llvm.nvvm.griddepcontrol"), so the knob reaches the
-# compile-only Hopper and Blackwell targets (drop_inert_configs). The wait
-# keeps the software pipeliner off its loop (ScheduleLoops).
+TRITON_EXTRA_OPTS = triton_extra_catalog()
 TRITON_PDL = ('none', 'wait', 'launch', 'loop', 'store')
 PDL_TARGETS = ('sm90', 'sm100', 'sm120')
-TILELANG_PASSES = {
-    'none': {}, 'index64': {'tl.config_index_bitwidth': 64}, 'novec': {'tirx.disable_vectorize': True},
-    'nocse': {'tirx.disable_cse_tir': True}, 'noasync': {'tl.enable_async_copy': False},
-    'ldgstg': {'tl.enable_lower_ldgstg': True, 'tl.enable_lower_ldgstg_predicated': True},
-    'smem_merge': {'tl.enable_aggressive_shared_memory_merge': True},
-    'smem_noreuse': {'tl.disable_shared_memory_reuse': True}, 'let_inline': {'tl.force_let_inline': True},
-    'inplace': {'tl.storage_rewrite_detect_inplace': True}, 'no_unswitch': {'tl.disable_loop_unswitching': True},
-    'unswitch_else': {'tl.loop_unswitching_allow_non_trivial_else': True},
-    'reducer_baseline': {'tl.reducer_force_baseline': True}, 'io_aware': {'tl.layout_cost_model': 'io-aware'},
-    'alias': {'tirx.noalias': False}, 'regs0': {'tl.ptxas_register_usage_level': 0},
-    'regs10': {'tl.ptxas_register_usage_level': 10}}
-# Configurations introduced after TileLang 0.1.14, which rejects their unknown
-# keys ("Invalid config option"): offered only where the installed release
-# declares them. The automatic warp-specialization scheduler (0.1.15) splits
-# producer and consumer warps of pipelined kernels on sm_90 and newer, so the
-# cross-target programs reach it; on sm_89 it is a no-op.
-VERSIONED_PASSES = {'auto_ws': {'tl.enable_auto_warp_specialization': 'role_based'}}
-TILELANG_PASSES.update({name: configs for name, configs in VERSIONED_PASSES.items()
-                        if set(configs) <= (declared_pass_keys() or set())})
-# cuTile (cuda.tile) kernel hints and the assumptions of an exported
-# signature: the expected number of resident CTAs per SM (0 = automatic),
-# the CTAs of a cluster (Hopper and newer) and whether array shapes and
-# strides are compile-time constants. Each changes what tileiras specializes
-# and schedules, not what the program computes. The tileiras optimization
-# level is the paired variant's knob (opt/opt2), as warps are Triton's.
-# Programmatic dependent launch (cuda.tile 13.4 bytecode): grid dependency
-# control operations inserted into every kernel of a program (pdl_rewrite).
-# Ordered with the kernel's memory operations through tokens, they are
-# barriers tileiras' scheduling must keep; on a GPU without PDL, or launched
-# without it, they do not change what the program computes.
-CUTILE_CONFIGS = {'cfg_occupancy': (0, 1, 2, 4), 'cfg_ctas': (1, 2),
+TILELANG_PASSES = tilelang_pass_catalog()
+CUTILE_WORKER_WARPS = cutile_worker_warps_space()
+CUTILE_CONFIGS = {'cfg_occupancy': (0, 1, 2, 4), 'cfg_ctas': (1, 2, 4),
+                  'cfg_worker_warps': CUTILE_WORKER_WARPS,
                   'cfg_pdl': ('none', 'wait', 'launch', 'loop', 'store'), 'cfg_static': (0, 1)}
 CUTILE_OPT_LEVELS = (3, 2, 1, 0)
-CONFIG_KNOBS = tuple(TRITON_CONFIGS) + ('cfg_pass', 'cfg_amd') + tuple(CUTILE_CONFIGS)
+CONFIG_KNOBS = (
+    tuple(TRITON_CONFIGS)
+    + ('cfg_opt_extra', 'cfg_pass', 'cfg_pass2', 'cfg_amd', 'cfg_emi')
+    + tuple(CUTILE_CONFIGS)
+)
 DEFAULT_CONFIG_PROB = 0.5  # share of sampled programs compiled under the default configuration
 
 # Targets a program is compiled for besides the GPU in use (see
@@ -89,23 +71,45 @@ NO_DIRECT_TO_LDS = ('gfx90a', 'gfx1100')
 
 
 def drop_inert_configs(params):
-    """Reset configuration knobs the program's target ignores, in place.
-
-    Triton's AMD lowering choices only reach HIP targets; on a CUDA target
-    the knob is inert, so keeping it would make semantically identical
-    programs look new to the pair-cell coverage. Sampling, knob mutation and
-    reduction all build programs through make_program, which applies this.
-    It stays out of legalize(): the reducer's core() asks legalize() whether
-    a knob is forced, and a reset tied to cfg_target would make the target
-    look necessary to every program that sets cfg_amd."""
-    if params.get('cfg_amd', 'none') != 'none' and params.get('cfg_target', 'native') not in HIP_TARGETS:
+    """Reset configuration knobs the program's target ignores, and canonicalize pairs."""
+    target = params.get('cfg_target', 'native')
+    if params.get('cfg_amd', 'none') != 'none' and target not in HIP_TARGETS:
         params['cfg_amd'] = 'none'
-    if params.get('cfg_amd') == 'async' and params.get('cfg_target') in NO_DIRECT_TO_LDS:
+    if params.get('cfg_amd') == 'async' and target in NO_DIRECT_TO_LDS:
         params['cfg_amd'] = 'none'
     # Triton's cfg_pdl (cuTile's has no such limit: the key sets the backend)
-    if 'cfg_maxnreg' in params and params.get('cfg_pdl', 'none') != 'none' \
-            and params.get('cfg_target', 'native') not in PDL_TARGETS:
+    if 'cfg_maxnreg' in params and params.get('cfg_pdl', 'none') != 'none' and target not in PDL_TARGETS:
         params['cfg_pdl'] = 'none'
+    # Triton's introspected extra CUDAOptions bundles
+    if 'cfg_opt_extra' in params and params['cfg_opt_extra'] != 'none':
+        opt = params['cfg_opt_extra']
+        if target in HIP_TARGETS:
+            params['cfg_opt_extra'] = 'none'
+        elif opt in HOPPER_ONLY_TRITON_OPTS and target not in CLUSTER_TARGETS:
+            params['cfg_opt_extra'] = 'none'
+        elif opt in BLACKWELL_ONLY_TRITON_OPTS and target not in BLACKWELL_TARGETS:
+            params['cfg_opt_extra'] = 'none'
+    # TileLang pairwise pass-config canonicalization (sorted, conflict-free, target-gated)
+    if 'cfg_pass' in params:
+        p1 = params.get('cfg_pass', 'none')
+        p2 = params.get('cfg_pass2', 'none') if 'cfg_pass2' in params else 'none'
+        if target not in CLUSTER_TARGETS:
+            if p1 in HOPPER_ONLY_TILELANG_PASSES:
+                p1 = 'none'
+            if p2 in HOPPER_ONLY_TILELANG_PASSES:
+                p2 = 'none'
+        if p1 == 'none' and p2 != 'none':
+            p1, p2 = p2, 'none'
+        if p2 == p1 or tilelang_passes_conflict(p1, p2):
+            p2 = 'none'
+        if p1 != 'none' and p2 != 'none' and p1 > p2:
+            p1, p2 = p2, p1
+        params['cfg_pass'] = p1
+        if 'cfg_pass2' in params:
+            params['cfg_pass2'] = p2
+    # cuTile clusters require Hopper+
+    if 'cfg_ctas' in params and params['cfg_ctas'] != 1 and target not in CLUSTER_TARGETS:
+        params['cfg_ctas'] = 1
     return params
 
 
@@ -117,12 +121,15 @@ def launch_options(params, backend):
             options['occupancy'] = params['cfg_occupancy']
         if params.get('cfg_ctas', 1) > 1:
             options['num_ctas'] = params['cfg_ctas']
+        if params.get('cfg_worker_warps'):
+            options['num_worker_warps'] = params['cfg_worker_warps']
         if params.get('cfg_static'):
             options['static'] = 1
         return options
     if backend == 'tilelang':
-        configs = TILELANG_PASSES[params.get('cfg_pass', 'none')]
-        return {'pass_configs': dict(configs)} if configs else {}
+        configs = merge_tilelang_passes(TILELANG_PASSES, params.get('cfg_pass', 'none'),
+                                        params.get('cfg_pass2', 'none'))
+        return {'pass_configs': configs} if configs else {}
     options = {}
     if params.get('cfg_maxnreg'):
         options['maxnreg'] = params['cfg_maxnreg']
@@ -132,6 +139,9 @@ def launch_options(params, backend):
         options['num_stages'] = params['cfg_stages']
     if params.get('cfg_ftz', 1) == 0:
         options['enable_reflect_ftz'] = False
+    extra = TRITON_EXTRA_OPTS.get(params.get('cfg_opt_extra', 'none'))
+    if extra:
+        options.update(extra)
     return options
 
 
@@ -201,14 +211,18 @@ class Slice:
     CONFIGS = ()
 
     def config_space(self, backend):
+        emi = EMI_MODES if self.name not in ('gluon', 'edge') else ('none',)
         if backend == 'tilelang':
-            return {'cfg_pass': tuple(TILELANG_PASSES), 'cfg_target': TARGETS[backend]}
+            passes = tuple(TILELANG_PASSES)
+            return {'cfg_pass': passes, 'cfg_pass2': passes, 'cfg_target': TARGETS[backend], 'cfg_emi': emi}
         if backend == 'cutile':
-            return {**CUTILE_CONFIGS, 'cfg_target': TARGETS[backend]}
+            return {**CUTILE_CONFIGS, 'cfg_target': TARGETS[backend], 'cfg_emi': emi}
         space = {knob: TRITON_CONFIGS[knob] for knob in ('cfg_maxnreg', 'cfg_fusion') + self.CONFIGS}
+        space['cfg_opt_extra'] = tuple(TRITON_EXTRA_OPTS)
         space['cfg_target'] = TARGETS[backend]
         space['cfg_amd'] = AMD_CONFIGS
         space['cfg_pdl'] = TRITON_PDL
+        space['cfg_emi'] = emi
         return space
 
     # ---- knob space ---------------------------------------------------------

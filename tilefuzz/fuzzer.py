@@ -823,6 +823,7 @@ class TileFuzz:
                 for name, s in self.scheduler.states.items()
             },
             "slice_lowering_features": self.scheduler.lowering_stats()["features"],
+            "slices_bandit": self.scheduler.bandit_stats(),
             "campaign_seconds": round(self._campaign_seconds(), 1),
             "timeline_origin": self.timeline_origin,
             "discovery": self._discovery(),

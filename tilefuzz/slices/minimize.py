@@ -20,7 +20,8 @@ SIMPLEST = {
     'gm': 1, 'gn': 1, 'gk': 1, 'areg': 0, 'kpack': 1, 'policy': 'Square', 'loop': 'pipelined',
     'clear_accum': 0, 'op': 'add', 'blocks': 1, 'slots': 16, 'contention': 'mod', 'mask': 0,
     'sem': 'relaxed', 'in_dt': 'f32', 'via': 'none', 'mix': 'wide', 'rows': 1, 'mode': 'rtne', 'block': 128,
-    'cfg_occupancy': 0, 'cfg_ctas': 1, 'cfg_pdl': 'none', 'cfg_static': 0, 'opt': 3, 'lat': 0, 'tma': 'auto',
+    'cfg_occupancy': 0, 'cfg_ctas': 1, 'cfg_worker_warps': 0, 'cfg_pdl': 'none', 'cfg_static': 0,
+    'cfg_emi': 'none', 'cfg_opt_extra': 'none', 'cfg_pass2': 'none', 'opt': 3, 'lat': 0, 'tma': 'auto',
     'split': 1, 'tloop': 1, 'promote': 0, 'scalars': 0,
     'causal': 0, 'qtail': 0, 'ktail': 0, 'nnz': 1, 'bound': 'full', 'kmode': 'trans', 'pmode': 'cast',
     'amode': 'scale', 'div': 'ieee',
@@ -28,8 +29,10 @@ SIMPLEST = {
 # Cheap, rarely essential knobs first; the operation-defining ones last.
 # Conversions are reset front to back: a reset step's conversion moves to
 # the next step, then to the output store, where one conversion remains.
-ORDER = ('cfg_target', 'cfg_amd', 'cfg_pass', 'cfg_maxnreg', 'cfg_fusion', 'cfg_stages', 'cfg_ftz',
-         'cfg_occupancy', 'cfg_ctas', 'cfg_pdl', 'cfg_static', 'pair', 'warps2', 'threads2', 'opt2', 'opt', 'lat', 'tma',
+ORDER = ('cfg_target', 'cfg_emi', 'cfg_amd', 'cfg_pass2', 'cfg_pass', 'cfg_opt_extra', 'cfg_maxnreg',
+         'cfg_fusion', 'cfg_stages', 'cfg_ftz',
+         'cfg_occupancy', 'cfg_ctas', 'cfg_worker_warps', 'cfg_pdl', 'cfg_static', 'pair', 'warps2', 'threads2',
+         'opt2', 'opt', 'lat', 'tma',
          'scalars', 'promote', 'split', 'tloop',
          # cuTile-only forms of the atomic, memory, round and math slices
          # (reset to their first value, the default form)
@@ -40,7 +43,7 @@ ORDER = ('cfg_target', 'cfg_amd', 'cfg_pass', 'cfg_maxnreg', 'cfg_fusion', 'cfg_
          'post2_op', 'post1_op', 'pre3_op', 'pre2_op', 'pre1_op', 'pre1_dt', 'pre2_dt', 'pre3_dt',
          'post1_dt', 'post2_dt', 'out_dt', 'stage', 'scope', 'batch', 'nanprop', 'dst', 'keep', 'clear',
          'shape', 'axis', 'reverse', 'sem', 'mask', 'contention', 'slots', 'blocks', 'n',
-         'via', 'rows', 'block', 'mix', 'mode', 'yform', 'widen',
+         'via', 'rows', 'cols', 'axis_flip', 'dyn_stride', 'regime', 'layout', 'block', 'mix', 'mode', 'yform', 'widen',
          'hint', 'cache', 'evict', 'volatile', 'scache', 'sevict', 'coalesced', 'disable_tma', 'padding',
          'fill', 'transform', 'grid', 'origin', 'row_pad', 'col_extent', 'row_extent', 'view', 'tile', 'access',
          'store', 'op3', 'arg3', 'scope3', 'op2', 'arg2', 'scope2', 'op1', 'arg1', 'scope1', 'source',

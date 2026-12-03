@@ -41,12 +41,19 @@ def semantics(program, config=None):
     """The harness without the kernel, its launch and its compilation
     settings: equal texts compute equal expected outputs from equal inputs."""
     from . import emit_slice
+    from .base import pdl_rewrite
+    from .emi import emi_rewrite
     slice_ = SLICES[program.slice]
     params = dict(program.params)
     plan = slice_.legalize(params, program.backend)
     code = emit_slice(program, config)
     kernel = slice_.kernel_source(params, plan, program.backend)
-    code = code.replace(kernel, '<kernel>')
+    kernel_rw = emi_rewrite(kernel, program.params.get('cfg_emi', 'none'), program.backend)
+    if program.backend in ('cutile', 'triton'):
+        kernel_rw = pdl_rewrite(kernel_rw, program.params.get('cfg_pdl', 'none'), program.backend)
+    code = code.replace(kernel_rw, '<kernel>').replace(kernel, '<kernel>')
+    # Drop PDL extra import added by pdl_rewrite (pure lowering)
+    code = code.replace('import triton.language.extra.cuda  # noqa: F401 (tl.extra.cuda.gdc_*)\n', '')
     # the cuTile prelude (its launch loader) belongs to the DSL, not to the computation
     from .runtime import CUTILE_IMPORT
     code = code.replace(CUTILE_IMPORT, 'import cuda.tile as ct')

@@ -12,10 +12,10 @@ from tools.dsl_semantics import measure
 
 class TestSlicesCore(unittest.TestCase):
     def test_registry_and_backend_counts(self):
-        self.assertEqual(len(SLICES), 29)
-        self.assertEqual(len(available("tilelang")), 26)
-        self.assertEqual(len(available("triton")), 23)
-        self.assertEqual(len(available("cutile")), 20)
+        self.assertEqual(len(SLICES), 31)
+        self.assertEqual(len(available("tilelang")), 28)
+        self.assertEqual(len(available("triton")), 25)
+        self.assertEqual(len(available("cutile")), 22)
 
     def test_all_slices_sample_legalize_emit_parse_and_roundtrip(self):
         rng = random.Random(12345)

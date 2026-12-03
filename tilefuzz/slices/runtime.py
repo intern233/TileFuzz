@@ -1329,7 +1329,7 @@ def _slice_cutile_launch(kernel, grid, args, options):
     import sys
     import cuda.tile as ct
     state = globals().get('_SLICE_CUTILE') or {}
-    hints = {k: options[k] for k in ('opt_level', 'occupancy', 'num_ctas') if k in options}
+    hints = {k: options[k] for k in ('opt_level', 'occupancy', 'num_ctas', 'num_worker_warps') if k in options}
     if os.environ.get('TILESMITH_CUTILE_OPT_LEVEL'):
         hints['opt_level'] = int(os.environ['TILESMITH_CUTILE_OPT_LEVEL'])
     try:

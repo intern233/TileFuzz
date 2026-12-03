@@ -33,14 +33,18 @@ from .linattn import LinattnSlice
 from .moe import MoeSlice
 from .gluon import GluonSlice
 from .tlayout import TlayoutSlice
+from .special import SpecialSlice
+from .strided import StridedSlice
 from .base import drop_inert_configs, pdl_rewrite
+from .emi import emi_rewrite
 from .conv import conv_dims
 
 SLICES = {s.name: s for s in (CastSlice(), ReduceSlice(), ScanSlice(), GemmSlice(), AtomicSlice(), RoundSlice(),
                               MathSlice(), LayoutSlice(), LoopSlice(), MemorySlice(), AttentionSlice(),
                               EdgeSlice(), ScheduleSlice(), DynShapeSlice(), ThreadSlice(), ComposeSlice(),
                               WarpSlice(), ScaledSlice(), ConvSlice(), GmmSlice(), WspecSlice(), DecodeSlice(), BsparseSlice(), PyfrontSlice(),
-                              LinattnSlice(), MoeSlice(), GluonSlice(), TlayoutSlice(), AttnbwdSlice())}
+                              LinattnSlice(), MoeSlice(), GluonSlice(), TlayoutSlice(), AttnbwdSlice(),
+                              SpecialSlice(), StridedSlice())}
 
 
 def available(backend, names=None):
@@ -83,6 +87,7 @@ def make_program(name, params, backend):
 
 def emit_slice(program, config):
     code = SLICES[program.slice].emit(program, config)
+    code = emi_rewrite(code, program.params.get('cfg_emi', 'none'), program.backend)
     if program.backend in ('cutile', 'triton'):
         code = pdl_rewrite(code, program.params.get('cfg_pdl', 'none'), program.backend)
     return code
@@ -92,12 +97,24 @@ def slice_origin(program):
     """The focus of a slice program, separating wrong-result mechanisms that
     share the checker's message: its core knobs and dtype path."""
     p = program.params
+    if program.slice == 'special':
+        return f"special {p['op']} {p['dt']}>{p['out_dt']} {p['regime']} n{p['n']}"
+    if program.slice == 'strided':
+        return f"strided {p['layout']} {p['op']} {p['dt']}>{p['out_dt']} {p['rows']}x{p['cols']} dyn={p['dyn_stride']}"
     if program.slice == 'gemm':
         return f"gemm {p['mma_dt']}>{p['acc']} tA{p['trans_a']} tB{p['trans_b']}"
     if program.slice == 'atomic':
         return f"atomic {p['op']} {p['in_dt']} {p['contention']} slots{p['slots']}"
     if program.slice == 'round':
         return f"round {p['src']}>{p['via']}>{p['dst']} {p.get('mode', 'rtne')}"
+    if program.slice == 'special':
+        features.add(f"path:special {params['op']}@{params['dt']}>{params['out_dt']}")
+        features.add(f"path:special regime={params['regime']} n={params['n']}")
+        return features
+    if program.slice == 'strided':
+        features.add(f"path:strided {params['layout']}@{params['op']} {params['dt']}>{params['out_dt']}")
+        features.add(f"path:strided {params['rows']}x{params['cols']} dyn={params['dyn_stride']}")
+        return features
     if program.slice == 'math':
         return f"math {p['fn']} {p['in_dt']} {p['values']}" + (' widen' if p['widen'] else '')
     if program.slice == 'layout':
@@ -197,6 +214,14 @@ def _path_features(program):
             if op != 'none':
                 features.add(f'path:op {op}@{dtype}')
             conversion(dtype, target)
+    if program.slice == 'special':
+        features.add(f"path:special {params['op']}@{params['dt']}>{params['out_dt']}")
+        features.add(f"path:special regime={params['regime']} n={params['n']}")
+        return features
+    if program.slice == 'strided':
+        features.add(f"path:strided {params['layout']}@{params['op']} {params['dt']}>{params['out_dt']}")
+        features.add(f"path:strided {params['rows']}x{params['cols']} dyn={params['dyn_stride']}")
+        return features
     if program.slice == 'math':
         fn = plan['fn']
         features.add(f"path:math {params['fn']}@{params['in_dt']}")
