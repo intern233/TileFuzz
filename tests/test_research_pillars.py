@@ -79,7 +79,7 @@ class TestResearchPillars(unittest.TestCase):
                     code = emit_slice(prog, cfg)
                     ast.parse(code)
                     if mode != "none":
-                        self.assertTrue("_emi_" in code or "T.clear(" in code or "+ 1) > 0" in code)
+                        self.assertTrue("_emi_" in code or "T.clear(" in code or "+ 1) > 0" in code or "% 3) > 0" in code)
                     # EMI must not change semantic identity for cross-DSL twins
                     self.assertEqual(semantics(prog, cfg), base_sem)
 
@@ -292,6 +292,213 @@ class TestResearchPillars(unittest.TestCase):
         sched.restore(snap)
         self.assertEqual(len(sched.global_cores), 1)
         self.assertEqual(sched.global_cores[0][1], "triton_pass_failure:real")
+
+    def test_pillar7_ir_guided_sanitizer_risk_and_dedup(self):
+        from unittest.mock import patch
+        from tilefuzz.sanitizer import lowering_risk_profile, risk_signature, should_audit
+
+        rng = random.Random(42)
+        p_cast = make_program("cast", dict(SLICES["cast"].sample(rng, "tilelang"), cfg_emi="none", cfg_pass="none", cfg_pass2="none"), "tilelang")
+        p_pipe = make_program("pipeline", dict(SLICES["pipeline"].sample(rng, "tilelang"), cfg_emi="opaque_if", cfg_pass="smem_merge"), "tilelang")
+
+        # Async/shared/barrier lowering profile -> strong racecheck + initcheck + synccheck scores
+        low_smem = frozenset(("asm:cp.async", "call:tl::ptx_ldmatrix_x4", "call:__syncthreads", "call:buf_dyn_shmem"))
+        scores_smem, tok_smem = lowering_risk_profile(p_pipe, low_smem)
+        self.assertGreater(scores_smem["racecheck"], 2.0)
+        self.assertGreater(scores_smem["initcheck"], 2.0)
+        self.assertGreater(scores_smem["synccheck"], 2.0)
+
+        # Vectorized global pointer + atomic lowering -> strong memcheck score
+        low_mem = frozenset(("cast:uint4", "asm:atom.global.add", "ptx:ld.local.v4"))
+        scores_mem, _ = lowering_risk_profile(p_cast, low_mem)
+        self.assertGreater(scores_mem["memcheck"], scores_mem["synccheck"])
+
+        # Trivial scalar lowering with no risk tokens -> much lower audit rate than risky lowering
+        with patch("tilefuzz.sanitizer.find_compute_sanitizer", return_value="/usr/bin/compute-sanitizer"):
+            r_triv = sum(
+                should_audit(p_cast, 0.1, random.Random(i), lowering=frozenset(("ptx:add.f32",)))[0]
+                for i in range(400)
+            )
+            r_risk = sum(
+                should_audit(p_pipe, 0.1, random.Random(i), lowering=low_smem, fresh_lowering=True)[0]
+                for i in range(400)
+            )
+            self.assertGreater(r_risk, r_triv * 5)
+
+            # Audited risk-signature deduplication sharply lowers repeat audit rate
+            sig = risk_signature(p_pipe, tok_smem)
+            audited = {(sig, t) for t in ("memcheck", "synccheck", "initcheck", "racecheck")}
+            r_dedup = sum(
+                should_audit(p_pipe, 0.1, random.Random(i), lowering=low_smem, fresh_lowering=True, audited_sigs=audited)[0]
+                for i in range(400)
+            )
+            self.assertLess(r_dedup, r_risk * 0.3)
+
+    def test_pillar8_self_diff_oracle_peers_and_rich_fp(self):
+        from tilefuzz.diff_oracle import build_self_diff_bundle, derive_diff_peer, is_pure_float_program
+
+        rng = random.Random(13)
+        cfg = Config(input_seed=0)
+
+        # Foreign compile-only target and non-deterministic atomic slice must be skipped
+        p_foreign = make_program("cast", dict(SLICES["cast"].sample(rng, "triton"), cfg_target="sm90"), "triton")
+        self.assertIsNone(derive_diff_peer(p_foreign, rng))
+        p_atomic = make_program("atomic", dict(SLICES["atomic"].sample(rng, "triton"), cfg_target="native"), "triton")
+        self.assertIsNone(derive_diff_peer(p_atomic, rng))
+
+        # Active EMI -> strips cfg_emi to 'none' on all 3 DSLs, and bundle parses cleanly
+        for backend in ("tilelang", "triton", "cutile"):
+            raw = SLICES["cast"].sample(rng, backend)
+            raw["cfg_target"] = "native"
+            raw["cfg_emi"] = "switch_cfg"
+            raw["in_dt"] = "f32"
+            raw["out_dt"] = "f32"
+            raw["pre1_op"] = "add"
+            raw["pre1_dt"] = "f32"
+            raw["pre2_op"] = "none"
+            raw["pre2_dt"] = "f32"
+            raw["pre3_op"] = "none"
+            raw["pre3_dt"] = "i32"  # inactive stage dtype must not disqualify pure-float check
+            prog = make_program("cast", raw, backend)
+            self.assertTrue(is_pure_float_program(prog))
+            spec = derive_diff_peer(prog, rng)
+            self.assertIsNotNone(spec)
+            peer, axis, strict = spec
+            self.assertEqual(peer.params["cfg_emi"], "none")
+            self.assertTrue(axis.startswith("emi:"))
+            self.assertTrue(strict)
+            ca, cb, drv, rich = build_self_diff_bundle(prog, peer, axis, strict, cfg)
+            self.assertTrue(rich)
+            ast.parse(ca)
+            ast.parse(cb)
+            ast.parse(drv)
+
+        # cuTile opt_level=3 default -> compares against opt_level=0
+        raw_ct = SLICES["gemm"].sample(rng, "cutile")
+        raw_ct["cfg_target"] = "native"
+        raw_ct["cfg_emi"] = "none"
+        raw_ct["cfg_worker_warps"] = 0
+        raw_ct["cfg_occupancy"] = 0
+        raw_ct["opt"] = 3
+        prog_ct = make_program("gemm", raw_ct, "cutile")
+        peer_ct, axis_ct, strict_ct = derive_diff_peer(prog_ct, rng)
+        self.assertEqual(peer_ct.params["opt"], 0)
+        self.assertEqual(axis_ct, "opt:3>0")
+        self.assertFalse(strict_ct)
+
+    def test_pillar9_contextual_bandit_and_core_boundary_mutation(self):
+        from tilefuzz.slices.bandit import ContextualDiscoveryBandit, DiscoveryBandit
+        from tilefuzz.slices.minimize import matches
+
+        cal = NoveltyCalibrator()
+        cb = ContextualDiscoveryBandit(("default", "emi", "opt_bundle", "emi_and_opt"), warmup=1)
+        # Context A strikes bugs on emi_and_opt; context B goes dry on emi_and_opt and strikes on default
+        for i in range(20):
+            bug_a = f"ba_{i}" if i < 6 else None
+            cb.observe("slice_A", "emi_and_opt", 1.0, bug_a, {"fa"}, mode="exec")
+            cal.observe("exec", novel_proxy=(i == 0), novel_bug=(bug_a is not None))
+            cb.observe("slice_A", "default", 1.0, None, {"fb"}, mode="exec")
+            cal.observe("exec", novel_proxy=False, novel_bug=False)
+            cb.observe("slice_B", "emi_and_opt", 1.0, None, {"fc"}, mode="exec")
+            cal.observe("exec", novel_proxy=False, novel_bug=False)
+            bug_b = f"bb_{i}" if i < 6 else None
+            cb.observe("slice_B", "default", 1.0, bug_b, {"fd"}, mode="exec")
+            cal.observe("exec", novel_proxy=(i == 0), novel_bug=(bug_b is not None))
+
+        # Contextual posteriors must differentiate slice_A vs slice_B cleanly!
+        self.assertGreater(
+            cb.expected_rate("slice_A", "emi_and_opt", "mix", cal),
+            cb.expected_rate("slice_A", "default", "mix", cal) * 2.0,
+        )
+        self.assertGreater(
+            cb.expected_rate("slice_B", "default", "mix", cal),
+            cb.expected_rate("slice_B", "emi_and_opt", "mix", cal) * 2.0,
+        )
+
+        # Backward-compatible restore from flat DiscoveryBandit snapshot (no 'cond' key)
+        flat = DiscoveryBandit(("default", "emi"))
+        flat.observe("emi", 1.0, "b1", {"f"}, mode="exec")
+        restored_cb = ContextualDiscoveryBandit.restore(flat.snapshot())
+        self.assertEqual(restored_cb.arms["emi"].tests, 1)
+        self.assertEqual(restored_cb.cond, {})
+
+        # Bug-core boundary mutation: stays at Hamming distance 1 from a 2-knob core (escapes quarantine!)
+        rng = random.Random(101)
+        sched = SliceScheduler("tilelang", names=("cast",), scheduler_mode="bayesian")
+        core = {"cfg_pass": "index64", "cfg_pass2": "no_shuffle_elect", "cfg_target": "sm90"}
+        p_dummy = make_program("cast", dict(SLICES["cast"].sample(rng, "tilelang"), **core), "tilelang")
+        sched.add_core(p_dummy, core, "other:b128", "other")
+        sched.states["cast"].buckets["other:b128"] = 5
+        cand = sched._mutate_core_boundary("cast", SLICES["cast"], sched.states["cast"], SLICES["cast"].space("tilelang"), None, rng, None, transform=None)
+        self.assertIsNotNone(cand)
+        # Must NOT match the exact quarantined core, yet must preserve at least 2 of the 3 core knobs!
+        self.assertFalse(matches(cand.params, core))
+        kept_matches = sum(
+            1 for k, v in core.items()
+            if matches(cand.params, {k: v})
+        )
+        self.assertGreaterEqual(kept_matches, 2)
+
+    def test_pillar10_knob_schema_amd_pairwise_and_gluon_fix(self):
+        from tilefuzz.slices.base import amd_config_spec
+        from tilefuzz.slices.knob_schema import introspect_backend_schema, is_safe_semantics_flag
+        from tilefuzz.slices.minimize import matches
+
+        # Declarative safety classifier
+        self.assertTrue(is_safe_semantics_flag("tl.enable_auto_schedule"))
+        self.assertTrue(is_safe_semantics_flag("wgp_cu_mode"))
+        self.assertTrue(is_safe_semantics_flag("use_block_pingpong"))
+        self.assertFalse(is_safe_semantics_flag("dump_amdgcn"))
+        self.assertFalse(is_safe_semantics_flag("tl.enable_fast_math"))
+        self.assertFalse(is_safe_semantics_flag("tl.disable_thread_storage_sync"))
+        self.assertFalse(is_safe_semantics_flag("debug"))
+        for b in ("tilelang", "triton", "cutile"):
+            self.assertEqual(introspect_backend_schema(b)["backend"], b)
+
+        # Pairwise AMD option canonicalization, conflict resolution, and RDNA gating
+        p_amd = {"cfg_target": "gfx950", "cfg_amd": "nonk32", "cfg_amd2": "kpack2"}
+        drop_inert_configs(p_amd)
+        self.assertEqual((p_amd["cfg_amd"], p_amd["cfg_amd2"]), ("kpack2", "nonk32"))
+        self.assertEqual(amd_config_spec(p_amd), "kpack2+nonk32")
+        self.assertTrue(matches(p_amd, {"cfg_amd": "nonk32"}))
+        self.assertTrue(matches(p_amd, {"cfg_amd2": "kpack2"}))
+
+        p_conflict = {"cfg_target": "gfx950", "cfg_amd": "nonk16", "cfg_amd2": "nonk32"}
+        drop_inert_configs(p_conflict)
+        self.assertEqual((p_conflict["cfg_amd"], p_conflict["cfg_amd2"]), ("nonk16", "none"))
+
+        p_rdna_off = {"cfg_target": "gfx942", "cfg_amd": "wgp_cu", "cfg_amd2": "kpack2"}
+        drop_inert_configs(p_rdna_off)
+        self.assertEqual((p_rdna_off["cfg_amd"], p_rdna_off["cfg_amd2"]), ("kpack2", "none"))
+
+        p_rdna_on = {"cfg_target": "gfx1100", "cfg_amd": "wgp_cu", "cfg_amd2": "none"}
+        drop_inert_configs(p_rdna_on)
+        self.assertEqual(p_rdna_on["cfg_amd"], "wgp_cu")
+
+        # Gluon slice must exclude ctas2 (fixes ctas_per_cga=1 parse error)
+        g_space = SLICES["gluon"].space("triton")
+        self.assertNotIn("ctas2", g_space.get("cfg_opt_extra", ()))
+        self.assertEqual(g_space.get("cfg_amd2"), ("none",))
+
+        # Legacy resume compatibility: pre-Pillar-10 Triton snapshot (no cfg_amd2, no cond, 4 strategies)
+        rng = random.Random(2026)
+        legacy_sched = SliceScheduler("triton", names=("cast", "gemm"), scheduler_mode="bayesian")
+        snap = legacy_sched.snapshot()
+        # Strip Pillar-9/10 fields to simulate a pre-upgrade checkpoint
+        snap["bandits"]["strategies"]["arms"].pop("mutate_core_boundary", None)
+        snap["bandits"]["targets"].pop("cond", None)
+        snap["bandits"]["transforms"].pop("cond", None)
+        legacy_p = SLICES["cast"].sample(rng, "triton")
+        legacy_p.pop("cfg_amd2", None)
+        snap["states"]["cast"]["interesting"] = [legacy_p]
+        snap["states"]["cast"]["seeds"] = [[legacy_p, ["op:add"]]]
+        restored = SliceScheduler("triton", names=("cast", "gemm"), scheduler_mode="bayesian")
+        restored.restore(snap)
+        for _ in range(15):
+            prog = restored.next(rng)
+            self.assertIsNotNone(prog)
+            ast.parse(emit_slice(prog, Config(input_seed=0)))
+            restored.observe(prog, seconds=0.5, lowering={"op:add"})
 
 
 if __name__ == "__main__":

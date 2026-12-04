@@ -21,7 +21,7 @@ import zlib
 from tilefuzz.triage import NOISE_ROOTS, species
 
 from . import SLICES, available, path_features
-from .bandit import DiscoveryBandit, NoveltyCalibrator, target_mode
+from .bandit import ContextualDiscoveryBandit, DiscoveryBandit, NoveltyCalibrator, target_mode
 from .base import (
     CONFIG_KNOBS,
     DEFAULT_CONFIG_PROB,
@@ -30,15 +30,15 @@ from .base import (
     TARGETS,
     drop_inert_configs,
 )
+from .knob_schema import SCHEMA_TRIPLE_KNOBS, SYMMETRIC_KNOB_PAIRS
 
 SCHEDULER_MODES = ("stads", "bayesian", "uniform")
-STRATEGIES = ("aetg", "mutate_seed", "mutate_interesting", "crossover")
+STRATEGIES = ("aetg", "mutate_seed", "mutate_interesting", "crossover", "mutate_core_boundary")
 TRANSFORMS = ("default", "opt_bundle", "emi", "emi_and_opt")
 
 # High-impact core and compiler-stress knobs used for 3-way interaction novelty.
-_TRIPLE_KNOBS = frozenset((
-    "cfg_target", "cfg_pass", "cfg_pass2", "cfg_opt_extra", "cfg_emi", "cfg_pdl",
-    "cfg_amd", "cfg_worker_warps", "dt", "in_dt", "out_dt", "mma_dt", "acc",
+_TRIPLE_KNOBS = SCHEMA_TRIPLE_KNOBS | frozenset((
+    "dt", "in_dt", "out_dt", "mma_dt", "acc",
     "op", "kind", "fn", "layout", "regime", "mode", "case", "loop", "stage",
     "stage2", "stage3", "mid_stage",
 ))
@@ -72,6 +72,7 @@ def _classify_transform(params) -> str:
         or params.get("cfg_stages", 0) != 0
         or params.get("cfg_ftz", 1) == 0
         or params.get("cfg_amd", "none") != "none"
+        or params.get("cfg_amd2", "none") != "none"
         or params.get("cfg_pdl", "none") != "none"
         or params.get("cfg_occupancy", 0) != 0
         or params.get("cfg_ctas", 1) > 1
@@ -209,6 +210,8 @@ def _apply_target(params, space, target, rng):
     if target != prev:
         if "cfg_amd" in space and target in HIP_TARGETS and rng.random() >= DEFAULT_CONFIG_PROB:
             params["cfg_amd"] = rng.choice(space["cfg_amd"])
+            if "cfg_amd2" in space and params["cfg_amd"] != "none" and rng.random() < 0.5:
+                params["cfg_amd2"] = rng.choice(space["cfg_amd2"])
         if "cfg_pdl" in space and target in PDL_TARGETS and rng.random() >= DEFAULT_CONFIG_PROB:
             params["cfg_pdl"] = rng.choice(space["cfg_pdl"])
     drop_inert_configs(params)
@@ -227,10 +230,20 @@ def _apply_transform(params, space, transform: str, rng):
         if non_default_pool:
             for k in rng.sample(non_default_pool, k=min(len(non_default_pool), rng.choice((1, 2)))):
                 params[k] = rng.choice(space[k][1:])
-            # For TileLang, encourage true 2-pass bundles half the time when cfg_pass is set.
+            # For TileLang, encourage true 2-pass bundles when cfg_pass is set.
             if "cfg_pass2" in space and params.get("cfg_pass", "none") != "none" and len(space["cfg_pass2"]) > 1:
                 if rng.random() < 0.6:
                     params["cfg_pass2"] = rng.choice(space["cfg_pass2"][1:])
+            # For Triton on HIP targets, encourage pairwise AMD option bundles (cfg_amd + cfg_amd2).
+            if (
+                "cfg_amd" in space
+                and params.get("cfg_target", "native") in HIP_TARGETS
+                and len(space["cfg_amd"]) > 1
+            ):
+                if params.get("cfg_amd", "none") == "none":
+                    params["cfg_amd"] = rng.choice(space["cfg_amd"][1:])
+                if "cfg_amd2" in space and len(space["cfg_amd2"]) > 1 and rng.random() < 0.6:
+                    params["cfg_amd2"] = rng.choice(space["cfg_amd2"][1:])
     if "cfg_emi" in space:
         if transform in ("emi", "emi_and_opt") and len(space["cfg_emi"]) > 1:
             params["cfg_emi"] = rng.choice(space["cfg_emi"][1:])
@@ -289,13 +302,13 @@ class SliceScheduler:
         self._global_bucket_slices = {}  # bucket -> set of slices that hit it
         self._global_bucket_cfgs = {}    # bucket -> list of recent cfg_* dicts
 
-        # Hierarchical rare-event-safe discounted Bayesian bandits (active in 'bayesian' mode).
+        # Hierarchical rare-event-safe discounted Bayesian bandits (contextual on slice for target & transform).
         self.calibrator = NoveltyCalibrator()
         self.slice_bandit = DiscoveryBandit(self.names, warmup=2, idle_gamma=0.992)
         self.strategy_bandit = DiscoveryBandit(STRATEGIES, warmup=2, idle_gamma=0.985)
         self.mode_bandit = DiscoveryBandit(("exec", "compile_only"), warmup=2, idle_gamma=0.985)
-        self.target_bandit = DiscoveryBandit(TARGETS.get(backend, ("native",)), warmup=1, idle_gamma=0.99)
-        self.transform_bandit = DiscoveryBandit(TRANSFORMS, warmup=2, idle_gamma=0.985)
+        self.target_bandit = ContextualDiscoveryBandit(TARGETS.get(backend, ("native",)), warmup=1, idle_gamma=0.99)
+        self.transform_bandit = ContextualDiscoveryBandit(TRANSFORMS, warmup=2, idle_gamma=0.985)
         self._last_decision = None  # (slice_name, strategy, target, transform)
 
     # ---- selection ----------------------------------------------------------
@@ -373,6 +386,8 @@ class SliceScheduler:
                 eligible.append("mutate_interesting")
             if len(state.seeds) + len(state.interesting) >= 2:
                 eligible.append("crossover")
+            if state.cores or state.soft_cores or self.global_cores:
+                eligible.append("mutate_core_boundary")
             return self.strategy_bandit.choose(eligible, "mix", self.calibrator, rng)
         if (state.interesting or state.seeds) and rng.random() < self.mutate_prob:
             if state.seeds and (not state.interesting or rng.random() < 0.5):
@@ -432,6 +447,80 @@ class SliceScheduler:
                 best, best_score = program, score
         return best
 
+    def _mutate_core_boundary(self, name, slice_, state, space, free, rng, accept, transform=None):
+        """Pillar 9: Fault-neighborhood boundary perturbation around minimized bug cores.
+
+        Keeps |C|-1 knobs of a known minimal bug core C pinned while perturbing exactly
+        one core knob away from C (escaping quarantine while staying at Hamming distance 1
+        in the same compiler pass/lowering neighborhood) and freshly randomizing non-core knobs.
+        """
+        from . import make_program
+
+        core_pool = []
+        for kept, _, _ in state.cores:
+            if kept:
+                # Strongly prioritize multi-knob minimized cores (richer fault boundary).
+                core_pool.append((kept, 3.0 if len(kept) >= 2 else 1.5))
+        for kept, _ in state.soft_cores:
+            if kept:
+                core_pool.append((kept, 1.0))
+        for kept, _ in self.global_cores:
+            if kept:
+                core_pool.append((kept, 0.8))
+        if not core_pool:
+            return None
+
+        cores, weights = zip(*core_pool)
+        best, best_score = None, -1.0
+        for _ in range(6):
+            kept = rng.choices(cores, weights=weights, k=1)[0]
+            mutable_core = [
+                k for k in kept
+                if k in space and len(space[k]) > 1 and (free is None or k in free)
+            ]
+            if not mutable_core:
+                continue
+            drop_k = rng.choice(mutable_core)
+            alts = [v for v in space[drop_k] if v != kept[drop_k]]
+            if not alts:
+                continue
+
+            base = slice_.sample(rng, self.backend)
+            if transform is not None:
+                _apply_transform(base, space, transform, rng)
+
+            # Pin all remaining core knobs so we stay inside the same pass/feature neighborhood.
+            for k, v in kept.items():
+                if k == drop_k or k not in space or v not in space[k]:
+                    continue
+                if free is not None and k not in free:
+                    continue
+                base[k] = v
+
+            # Perturb the chosen boundary knob (prefer non-default alternatives for 1-knob cores).
+            if len(mutable_core) == 1:
+                non_def = [v for v in alts if v != space[drop_k][0]]
+                base[drop_k] = rng.choice(non_def or alts)
+            else:
+                base[drop_k] = rng.choice(alts)
+
+            # Prevent symmetric partner from accidentally re-supplying the perturbed value.
+            for a, b in SYMMETRIC_KNOB_PAIRS:
+                if drop_k == a and b in base and base[b] == kept[drop_k]:
+                    base[b] = "none"
+                elif drop_k == b and a in base and base[a] == kept[drop_k]:
+                    base[a] = "none"
+
+            program = make_program(name, self._with_structure(name, base, rng), self.backend)
+            if accept is not None and not accept(program):
+                continue
+            if self.adaptive and self.known(program, rng):
+                continue
+            score = state.novelty_score(program.params)
+            if score > best_score:
+                best, best_score = program, score
+        return best
+
     def next(self, rng=random, accept=None):
         """Return the next legalized SliceProgram, or None if all candidates were filtered."""
         from . import make_program
@@ -448,7 +537,20 @@ class SliceScheduler:
             eligible_t = ["default", "opt_bundle"]
             if "cfg_emi" in space and len(space["cfg_emi"]) > 1:
                 eligible_t.extend(["emi", "emi_and_opt"])
-            transform = self.transform_bandit.choose(eligible_t, "mix", self.calibrator, rng)
+            transform = self.transform_bandit.choose(name, eligible_t, "mix", self.calibrator, rng)
+
+        if strategy == "mutate_core_boundary":
+            program = self._mutate_core_boundary(name, slice_, state, space, free, rng, accept, transform=transform)
+            if program is not None:
+                self.choices[name] += 1
+                self._last_decision = (
+                    name,
+                    strategy,
+                    program.params.get("cfg_target", "native"),
+                    _classify_transform(program.params),
+                )
+                return program
+            strategy = "aetg"
 
         if strategy in ("mutate_seed", "mutate_interesting", "crossover"):
             program = self._mutate(name, slice_, state, strategy, space, free, rng, accept, transform=transform)
@@ -476,6 +578,7 @@ class SliceScheduler:
             else:
                 pool = eligible_targets
             target = self.target_bandit.choose(
+                name,
                 pool,
                 lambda t: target_mode(t, self.backend),
                 self.calibrator,
@@ -551,22 +654,25 @@ class SliceScheduler:
 
     @staticmethod
     def _intersect_params(samples, cfg_only=False) -> dict:
-        """Non-default parameter intersection across failing samples (symmetric on cfg_pass/cfg_pass2)."""
+        """Non-default parameter intersection across failing samples (symmetric on paired cfg knobs)."""
         if len(samples) < 2:
             return {}
         out = {}
-        # Symmetric pass-set intersection for TileLang cfg_pass/cfg_pass2.
-        pass_sets = [
-            {s.get("cfg_pass", "none"), s.get("cfg_pass2", "none")} - {"none", None}
-            for s in samples
-        ]
-        common_passes = set.intersection(*pass_sets) if pass_sets else set()
-        if len(common_passes) == 1:
-            out["cfg_pass"] = next(iter(common_passes))
+        sym_keys = set()
+        for a, b in SYMMETRIC_KNOB_PAIRS:
+            sym_keys.add(a)
+            sym_keys.add(b)
+            val_sets = [{s.get(a, "none"), s.get(b, "none")} - {"none", None} for s in samples]
+            common = set.intersection(*val_sets) if val_sets else set()
+            if len(common) == 1:
+                out[a] = next(iter(common))
+            elif len(common) == 2:
+                v1, v2 = sorted(common)
+                out[a], out[b] = v1, v2
         # Direct key intersection for all other non-default knobs.
         keys = set.intersection(*(set(s.keys()) for s in samples))
         for k in sorted(keys):
-            if k in ("cfg_pass", "cfg_pass2"):
+            if k in sym_keys:
                 continue
             if cfg_only and (not k.startswith("cfg_") or k == "cfg_target"):
                 continue
@@ -692,8 +798,8 @@ class SliceScheduler:
             self.slice_bandit.observe(program.slice, seconds, species_id, proxy_features, mode=mode)
             self.strategy_bandit.observe(strategy, seconds, species_id, proxy_features, mode=mode)
             self.mode_bandit.observe(mode, seconds, species_id, proxy_features, mode=mode)
-            self.target_bandit.observe(target, seconds, species_id, proxy_features, mode=mode)
-            self.transform_bandit.observe(transform, seconds, species_id, proxy_features, mode=mode)
+            self.target_bandit.observe(program.slice, target, seconds, species_id, proxy_features, mode=mode)
+            self.transform_bandit.observe(program.slice, transform, seconds, species_id, proxy_features, mode=mode)
         self._last_decision = None
         return novel_bucket or bool(fresh) or bool(fresh_lowering)
 
@@ -813,6 +919,6 @@ class SliceScheduler:
             self.strategy_bandit = DiscoveryBandit.restore(bandits.get("strategies", {}))
             if "modes" in bandits:
                 self.mode_bandit = DiscoveryBandit.restore(bandits["modes"])
-            self.target_bandit = DiscoveryBandit.restore(bandits.get("targets", {}))
+            self.target_bandit = ContextualDiscoveryBandit.restore(bandits.get("targets", {}))
             if "transforms" in bandits:
-                self.transform_bandit = DiscoveryBandit.restore(bandits["transforms"])
+                self.transform_bandit = ContextualDiscoveryBandit.restore(bandits["transforms"])

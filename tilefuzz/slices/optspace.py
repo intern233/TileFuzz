@@ -9,6 +9,7 @@ from tilefuzz.backends.inspect_dsl import (
     declared_cutile_options,
     declared_pass_keys,
     declared_triton_cuda_options,
+    declared_triton_hip_options,
 )
 
 # Core TileLang semantics-preserving pass presets (always valid on TileLang >= 0.1.14).
@@ -137,3 +138,35 @@ def cutile_worker_warps_space() -> tuple:
     if declared is None or "num_worker_warps" in declared:
         return (0, 1, 2, 4, 8)
     return (0,)
+
+
+# Triton AMD option conflict pairs and RDNA-only gating (Pillar 10).
+RDNA_TARGETS = frozenset(("gfx1100",))
+RDNA_ONLY_AMD_OPTS = frozenset(("wgp_cu",))
+_AMD_CONFLICTS = (
+    frozenset(("nonk16", "nonk32")),
+    frozenset(("coexec", "expert")),
+    frozenset(("nobuffer", "noatomics")),
+    frozenset(("nobuffer", "smallrange")),
+)
+
+
+def triton_amd_conflict(a1: str, a2: str) -> bool:
+    if a1 == "none" or a2 == "none" or a1 == a2:
+        return False
+    pair = frozenset((a1, a2))
+    return any(pair == c for c in _AMD_CONFLICTS)
+
+
+def triton_amd_catalog(base_names: tuple) -> tuple:
+    """Extend Triton AMD options with AST-introspected HIPOptions fields."""
+    declared = declared_triton_hip_options()
+    out = list(base_names)
+    extras = (
+        ("wgp_cu", "wgp_cu_mode"),
+        ("coop_hip", "launch_cooperative_grid"),
+    )
+    for name, field in extras:
+        if name not in out and (declared is None or field in declared):
+            out.append(name)
+    return tuple(out)

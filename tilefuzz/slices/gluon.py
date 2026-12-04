@@ -100,8 +100,12 @@ class GluonSlice(Slice):
     def config_space(self, backend):
         space = super().config_space(backend)
         space['cfg_amd'] = ('none',)  # Gluon layouts here are NVIDIA's (warp size 32, mma v2)
+        space['cfg_amd2'] = ('none',)
         space['cfg_target'] = NVIDIA_TARGETS
         space['cfg_pdl'] = ('none',)  # gluon.jit kernels: no tl.extra.cuda grid dependency control
+        # Gluon explicitly declares ctas_per_cga=1 layouts; num_ctas=2 is structurally incompatible.
+        if 'cfg_opt_extra' in space:
+            space['cfg_opt_extra'] = tuple(o for o in space['cfg_opt_extra'] if o != 'ctas2')
         return space
 
     def space(self, backend):

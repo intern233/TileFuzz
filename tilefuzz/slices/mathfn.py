@@ -1091,7 +1091,8 @@ class MathSlice(Slice):
             '',
             'def main():',
             f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, {params.get('cfg_amd', 'none')!r})",
+            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
+            f"{__import__('tilefuzz.slices.base', fromlist=['amd_config_spec']).amd_config_spec(params)!r})",
             "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
             '    args, want = reference_case(seed)',
             f'    A = [_slice_tensor(a, s).view({valid!r}) for a, s in zip(args, {storage!r})]',

@@ -74,7 +74,7 @@ class TileFuzz:
         "slices", "scheduler", "candidates", "mutate_prob", "epsilon",
         "structures", "structure_dtypes", "minimize", "minimize_budget",
         "max_cores", "cross_dsl", "cross_dsl_backends", "localize",
-        "sanitizer_prob", "known_mechanism_explore",
+        "sanitizer_prob", "self_diff_prob", "known_mechanism_explore",
     )
 
     def __init__(self, config: Config = DEFAULT_CONFIG, resume_dir: Optional[str] = None):
@@ -101,6 +101,9 @@ class TileFuzz:
         self.localization_layers = Counter()
         self.route_stats: dict = {}
         self._twin_oracles: dict = {}
+        self._audited_sanitizer_sigs: set = set()
+        self.sanitizer_stats = Counter()
+        self.self_diff_stats = Counter()
 
         self.mechanism_priors = self._load_mechanism_priors(config)
         self.mechanism_rules = self._load_mechanism_rules(config)
@@ -459,7 +462,8 @@ class TileFuzz:
         return program
 
     def _execute(self, program: SliceProgram):
-        from tilefuzz.sanitizer import should_audit
+        from tilefuzz.diff_oracle import derive_diff_peer, is_pure_float_program
+        from tilefuzz.sanitizer import lowering_risk_profile, risk_signature, should_audit
         from tilefuzz.slices.bandit import target_mode
 
         self._inflight = (self._attempt, program.to_dict())
@@ -468,15 +472,44 @@ class TileFuzz:
         seconds = time.monotonic() - started
         lowering = self.oracle.last_lowering
 
-        # Secondary hardware-sanitizer oracle on passing executable programs.
-        if (
-            bug is None
-            and self.config.sanitizer_prob > 0.0
-            and target_mode(program.params.get("cfg_target", "native"), self.backend) == "exec"
-        ):
-            run_san, tool = should_audit(program, self.config.sanitizer_prob, random)
+        is_exec = target_mode(program.params.get("cfg_target", "native"), self.backend) == "exec"
+        state = self.scheduler.states.get(program.slice)
+        fresh_low = bool(lowering and state is not None and any(f not in state.lowering for f in lowering))
+
+        # Pillar 8: Metamorphic same-backend self-differential oracle on rich IEEE-754 inputs.
+        if bug is None and is_exec and self.config.self_diff_prob > 0.0 and random.random() < self.config.self_diff_prob:
+            spec = derive_diff_peer(program, random)
+            if spec is not None:
+                peer, axis, strict_bitwise = spec
+                sd_t0 = time.monotonic()
+                self.self_diff_stats["audits"] += 1
+                if is_pure_float_program(program):
+                    self.self_diff_stats["rich_fp_audits"] += 1
+                sd_bug = self.oracle.test_self_diff(program, peer, axis, strict_bitwise)
+                sd_tests = 1
+                if sd_bug is not None:
+                    # Confirm deterministic differential mismatch before reporting.
+                    sd_tests += 1
+                    confirm = self.oracle.test_self_diff(program, peer, axis, strict_bitwise)
+                    if confirm is not None and confirm.root_cause == sd_bug.root_cause:
+                        bug = sd_bug
+                        self.self_diff_stats["mismatches"] += 1
+                self._count_route("self_diff", time.monotonic() - sd_t0, sd_tests)
+
+        # Pillar 7: Lowered-IR-guided hardware-sanitizer audit on passing executable programs.
+        if bug is None and is_exec and self.config.sanitizer_prob > 0.0:
+            run_san, tool = should_audit(
+                program,
+                self.config.sanitizer_prob,
+                random,
+                lowering=lowering,
+                fresh_lowering=fresh_low,
+                audited_sigs=self._audited_sanitizer_sigs,
+            )
             if run_san:
                 san_t0 = time.monotonic()
+                self.sanitizer_stats[f"tool:{tool}"] += 1
+                self.sanitizer_stats["ir_guided" if lowering else "fallback"] += 1
                 san_bug = self.oracle.test_sanitizer(program, tool)
                 san_tests = 1
                 if san_bug is not None:
@@ -485,6 +518,11 @@ class TileFuzz:
                     confirm = self.oracle.test_sanitizer(program, tool)
                     if confirm is not None and confirm.root_cause == san_bug.root_cause:
                         bug = san_bug
+                        self.sanitizer_stats["violations"] += 1
+                else:
+                    _, matched = lowering_risk_profile(program, lowering)
+                    if matched and len(self._audited_sanitizer_sigs) < 4096:
+                        self._audited_sanitizer_sigs.add((risk_signature(program, matched), tool))
                 self._count_route("sanitizer", time.monotonic() - san_t0, san_tests)
 
         self._inflight = None
@@ -564,7 +602,7 @@ class TileFuzz:
             self.oracle.compilation_complete, self.oracle.last_lowering = saved
 
     def _minimize_slice(self, program: SliceProgram, bug: BugReport):
-        if not self.config.minimize or bug.root_cause in NOISE_ROOTS:
+        if not self.config.minimize or bug.root_cause in NOISE_ROOTS or bug.root_cause == "self_diff_mismatch":
             return
         wrong = bug.bug_type is BugType.WRONG_RESULT
         sanitizer_err = bug.bug_type is BugType.SANITIZER_ERROR
@@ -807,6 +845,8 @@ class TileFuzz:
             "cross_dsl": dict(self.cross_dsl_verdicts),
             "localize_tests": self.localize_tests,
             "localization": dict(self.localization_layers),
+            "sanitizer_stats": dict(self.sanitizer_stats),
+            "self_diff_stats": dict(self.self_diff_stats),
             "route_stats": self.route_stats,
         }
 

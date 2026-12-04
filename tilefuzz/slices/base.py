@@ -10,10 +10,14 @@ from .optspace import (
     BLACKWELL_TARGETS,
     HOPPER_ONLY_TILELANG_PASSES,
     HOPPER_ONLY_TRITON_OPTS,
+    RDNA_ONLY_AMD_OPTS,
+    RDNA_TARGETS,
     cutile_worker_warps_space,
     merge_tilelang_passes,
     tilelang_pass_catalog,
     tilelang_passes_conflict,
+    triton_amd_catalog,
+    triton_amd_conflict,
     triton_extra_catalog,
 )
 from .runtime import CUTILE_IMPORT, SOURCES, _SLICE_AMD, _SLICE_TARGETS, runtime_sources
@@ -42,7 +46,7 @@ CUTILE_CONFIGS = {'cfg_occupancy': (0, 1, 2, 4), 'cfg_ctas': (1, 2, 4),
 CUTILE_OPT_LEVELS = (3, 2, 1, 0)
 CONFIG_KNOBS = (
     tuple(TRITON_CONFIGS)
-    + ('cfg_opt_extra', 'cfg_pass', 'cfg_pass2', 'cfg_amd', 'cfg_emi')
+    + ('cfg_opt_extra', 'cfg_pass', 'cfg_pass2', 'cfg_amd', 'cfg_amd2', 'cfg_emi')
     + tuple(CUTILE_CONFIGS)
 )
 DEFAULT_CONFIG_PROB = 0.5  # share of sampled programs compiled under the default configuration
@@ -62,7 +66,7 @@ TARGETS = {'triton': ('native', 'sm80', 'sm90', 'sm100', 'sm120', 'gfx90a', 'gfx
 CLUSTER_TARGETS = ('sm90', 'sm100', 'sm120')  # thread-block clusters (num_ctas > 1)
 TARGET_PROB = 0.35  # share of sampled programs compiled for another target
 HIP_TARGETS = tuple(name for name, (vendor, _, _) in _SLICE_TARGETS.items() if vendor == 'hip')
-AMD_CONFIGS = tuple(_SLICE_AMD)  # Triton's AMD lowering choices; inert on CUDA targets
+AMD_CONFIGS = triton_amd_catalog(tuple(_SLICE_AMD))  # Triton's AMD lowering choices; inert on CUDA targets
 # AMD targets without direct-to-LDS loads: Triton's TargetFeatures::supportsDirectToLdsLoadBitWidth
 # accepts no width outside CDNA3/4/5, so use_async_copy on gfx90a (CDNA2) or gfx1100 (RDNA3) forms no
 # async copy (inert) or fails to lower the one it forms ("cannot lower 'ttg.async_copy_global_to_local'
@@ -70,13 +74,48 @@ AMD_CONFIGS = tuple(_SLICE_AMD)  # Triton's AMD lowering choices; inert on CUDA 
 NO_DIRECT_TO_LDS = ('gfx90a', 'gfx1100')
 
 
+def amd_config_spec(params):
+    """Join pairwise AMD lowering configs (`cfg_amd`, `cfg_amd2`) into one `_slice_target` string."""
+    a1 = params.get('cfg_amd', 'none')
+    a2 = params.get('cfg_amd2', 'none')
+    if a1 == 'none' and a2 == 'none':
+        return 'none'
+    if a1 == 'none':
+        return a2
+    if a2 == 'none' or a2 == a1:
+        return a1
+    return f'{a1}+{a2}'
+
+
 def drop_inert_configs(params):
     """Reset configuration knobs the program's target ignores, and canonicalize pairs."""
     target = params.get('cfg_target', 'native')
-    if params.get('cfg_amd', 'none') != 'none' and target not in HIP_TARGETS:
-        params['cfg_amd'] = 'none'
-    if params.get('cfg_amd') == 'async' and target in NO_DIRECT_TO_LDS:
-        params['cfg_amd'] = 'none'
+    if 'cfg_amd' in params or 'cfg_amd2' in params:
+        a1 = params.get('cfg_amd', 'none')
+        a2 = params.get('cfg_amd2', 'none') if 'cfg_amd2' in params else 'none'
+        if target not in HIP_TARGETS:
+            a1, a2 = 'none', 'none'
+        else:
+            if target in NO_DIRECT_TO_LDS:
+                if a1 == 'async':
+                    a1 = 'none'
+                if a2 == 'async':
+                    a2 = 'none'
+            if target not in RDNA_TARGETS:
+                if a1 in RDNA_ONLY_AMD_OPTS:
+                    a1 = 'none'
+                if a2 in RDNA_ONLY_AMD_OPTS:
+                    a2 = 'none'
+        if a1 == 'none' and a2 != 'none':
+            a1, a2 = a2, 'none'
+        if a2 == a1 or triton_amd_conflict(a1, a2):
+            a2 = 'none'
+        if a1 != 'none' and a2 != 'none' and a1 > a2:
+            a1, a2 = a2, a1
+        if 'cfg_amd' in params:
+            params['cfg_amd'] = a1
+        if 'cfg_amd2' in params:
+            params['cfg_amd2'] = a2
     # Triton's cfg_pdl (cuTile's has no such limit: the key sets the backend)
     if 'cfg_maxnreg' in params and params.get('cfg_pdl', 'none') != 'none' and target not in PDL_TARGETS:
         params['cfg_pdl'] = 'none'
@@ -223,6 +262,7 @@ class Slice:
         space['cfg_opt_extra'] = tuple(TRITON_EXTRA_OPTS)
         space['cfg_target'] = TARGETS[backend]
         space['cfg_amd'] = AMD_CONFIGS
+        space['cfg_amd2'] = AMD_CONFIGS
         space['cfg_pdl'] = TRITON_PDL
         space['cfg_emi'] = emi
         return space
@@ -434,7 +474,7 @@ class Slice:
             'def main():',
             f'    seed = {seed!r}',
             f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
+            f"{amd_config_spec(params)!r})",
             *('    ' + line for line in setup),
             f'    for label, options in {var_list!r}:',
         ]

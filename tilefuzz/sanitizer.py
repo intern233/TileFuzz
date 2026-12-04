@@ -1,22 +1,23 @@
-"""Selective CUDA hardware-sanitizer secondary oracle (compute-sanitizer).
+"""Lowered-IR-guided CUDA hardware-sanitizer secondary oracle (Pillar 7).
 
 Functional 0-ULP output checking cannot detect silent memory-safety bugs
 (out-of-bounds global/shared reads into allocator padding, uninitialized shared
 memory reads, warp-barrier divergence, or shared-memory RAW/WAR/WAW data races
 that happen not to lose a race on a single run).
 
-This module runs NVIDIA `compute-sanitizer` (`memcheck`, `synccheck`,
-`initcheck`, `racecheck`) selectively on executable programs that *passed*
-functional verification, strictly filtering out PyTorch/ATen/CUB/cuBLAS frames
-so only violations inside compiled DSL kernels (TileLang, Triton, cuTile) are
-reported as bugs.
+Instead of blind uniform sampling, this module scores each passing executable
+kernel directly from its observed lowered IR / PTX / CUDA features (`lowering`)
+plus compiler-transform metadata, computes a per-tool risk profile across
+(`memcheck`, `synccheck`, `initcheck`, `racecheck`), boosts auditing on novel
+lowering paths, and deduplicates clean audits by lowered risk signature.
 """
+import hashlib
 import os
 import re
 import shutil
 
 SANITIZER_TOOLS = ("memcheck", "synccheck", "initcheck", "racecheck")
-_TOOL_WEIGHTS = (0.40, 0.25, 0.20, 0.15)
+_FALLBACK_WEIGHTS = (0.40, 0.25, 0.20, 0.15)
 
 HIGH_RISK_SLICES = frozenset((
     "strided", "pipeline", "atomic", "schedule", "memory", "tlayout",
@@ -27,6 +28,35 @@ HIGH_RISK_PASSES = frozenset((
     "merge_static_smem", "no_storage_rewrite", "smem_merge", "inplace",
     "auto_ws", "noasync", "novec256", "ldgstg", "alias", "index64",
 ))
+
+# Lowered IR / PTX / CUDA feature substrings mapped to per-tool risk affinity.
+_IR_TOOL_TOKENS = {
+    "racecheck": (
+        "cp.async", "ldmatrix", "mma", "wgmma", "tma", "bar.sync", "syncthreads",
+        "local_store", "local_alloc", "async_copy", "st.shared", "ld.shared",
+        "mbarrier", "shfl", "scan", "buf_dyn_shmem", "shared",
+    ),
+    "synccheck": (
+        "bar.", "barrier", "syncthreads", "warpsync", "shfl", "vote",
+        "elect", "warp_specialize", "mbarrier", "redux",
+    ),
+    "memcheck": (
+        "cast:uint4", "cast:float4", "cast:int4", "cast:short4", "cast:half",
+        "atom", "red.", "ld.local", "st.local", "ldg", "stg",
+        "gather", "scatter", "tma", "cp.async",
+    ),
+    "initcheck": (
+        "local_alloc", "alloc_shared", "buf_dyn_shmem", "st.shared",
+        "ld.shared", "cp.async", "ld.local", "st.local", "smem",
+    ),
+}
+
+_SMEM_PASSES = frozenset(("smem_merge", "merge_static_smem", "inplace", "no_storage_rewrite", "smem_noreuse"))
+_MEM_PASSES = frozenset(("ldgstg", "index64", "alias", "novec256", "novec", "noasync"))
+_SYNC_PASSES = frozenset(("let_inline", "no_shuffle_elect", "auto_ws", "unswitch_else", "replay_binds"))
+
+_MEM_SLICES = frozenset(("strided", "memory", "atomic", "bsparse", "decode", "conv", "gmm"))
+_SYNC_SLICES = frozenset(("pipeline", "schedule", "wspec", "warp", "thread", "scan", "loop", "attention", "attnbwd"))
 
 _LIBRARY_FRAME_TOKENS = (
     "at::", "c10::", "cub::", "thrust::", "cutlass::", "nvjet_", "cudnn",
@@ -93,14 +123,122 @@ def is_high_risk(program) -> bool:
     return False
 
 
-def should_audit(program, base_prob: float, rng) -> tuple:
-    """Decide whether to run compute-sanitizer on a passing executable program."""
+def lowering_risk_profile(program, lowering=None) -> tuple:
+    """Compute per-tool risk scores and matched lowered-IR risk tokens.
+
+    Returns `(scores_dict, matched_tokens_frozenset)` where `scores_dict` maps
+    each tool in `SANITIZER_TOOLS` to a non-negative risk intensity.
+    """
+    scores = {tool: 0.0 for tool in SANITIZER_TOOLS}
+    matched = set()
+    p = program.params
+
+    # 1. White-box lowered-IR / PTX / CUDA feature scoring.
+    if lowering:
+        low_feats = [f.lower() for f in lowering]
+        for tool, tokens in _IR_TOOL_TOKENS.items():
+            hits = set()
+            for tok in tokens:
+                if any(tok in feat for feat in low_feats):
+                    hits.add(tok)
+            if hits:
+                # Sub-linear saturation so many copies of one family don't drown others.
+                scores[tool] += min(4.0, 1.0 + 0.65 * (len(hits) - 1))
+                matched.update(f"{tool}:{tok}" for tok in hits)
+
+    # 2. Compiler-transform and slice-level risk modifiers.
+    if p.get("cfg_emi", "none") != "none":
+        scores["synccheck"] += 1.5
+        scores["racecheck"] += 1.0
+        matched.add("cfg:emi")
+
+    passes = {p.get("cfg_pass", "none"), p.get("cfg_pass2", "none")} - {"none", None}
+    if passes & _SMEM_PASSES:
+        scores["initcheck"] += 2.0
+        scores["racecheck"] += 1.5
+        matched.add("cfg:smem_pass")
+    if passes & _MEM_PASSES:
+        scores["memcheck"] += 2.0
+        matched.add("cfg:mem_pass")
+    if passes & _SYNC_PASSES:
+        scores["synccheck"] += 1.8
+        scores["racecheck"] += 1.0
+        matched.add("cfg:sync_pass")
+
+    if p.get("cfg_opt_extra", "none") != "none":
+        scores["memcheck"] += 1.0
+        scores["racecheck"] += 1.0
+        matched.add("cfg:triton_extra")
+
+    if p.get("cfg_worker_warps", 0) not in (0, None):
+        scores["racecheck"] += 1.5
+        scores["synccheck"] += 1.5
+        matched.add(f"cfg:ww={p.get('cfg_worker_warps')}")
+
+    if program.slice in _MEM_SLICES:
+        scores["memcheck"] += 1.0
+    if program.slice in _SYNC_SLICES:
+        scores["racecheck"] += 0.8
+        scores["synccheck"] += 0.8
+
+    return scores, frozenset(matched)
+
+
+def risk_signature(program, matched_tokens) -> str:
+    """Compact signature deduplicating repeated clean audits of the same lowered risk class."""
+    raw = "|".join([program.backend, program.slice] + sorted(matched_tokens))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def should_audit(
+    program,
+    base_prob: float,
+    rng,
+    lowering=None,
+    fresh_lowering: bool = False,
+    audited_sigs=None,
+) -> tuple:
+    """Decide whether and which compute-sanitizer tool to run on a passing program.
+
+    Uses lowered-IR risk stratification when `lowering` is observed, boosts novel
+    lowering paths, selects the sanitizer tool proportionally to its IR-derived
+    risk score, and down-weights already cleanly-audited risk signatures.
+    Returns `(run_bool, tool_name)` (or `(False, '')`).
+    """
     if base_prob <= 0.0 or not find_compute_sanitizer():
         return False, ""
-    prob = min(0.35, base_prob * 2.5) if is_high_risk(program) else base_prob
+
+    scores, matched = lowering_risk_profile(program, lowering)
+    total_risk = sum(scores.values())
+
+    if lowering:
+        # White-box IR-guided probability scaling.
+        if total_risk <= 0.0:
+            prob = base_prob * 0.15
+        else:
+            # Smoothly scales from 1.0x up to 3.0x base_prob with risk intensity.
+            scale = min(3.0, 0.8 + 0.35 * total_risk)
+            if fresh_lowering:
+                scale = min(3.5, scale * 1.4)
+            prob = min(0.40, base_prob * scale)
+    else:
+        prob = min(0.35, base_prob * 2.5) if is_high_risk(program) else base_prob
+
+    # Tool selection: proportional to IR risk profile (fallback to default weights if flat).
+    if total_risk > 0.0:
+        weights = [scores[t] + 0.05 for t in SANITIZER_TOOLS]
+    else:
+        weights = list(_FALLBACK_WEIGHTS)
+    tool = rng.choices(SANITIZER_TOOLS, weights=weights, k=1)[0]
+
+    # Risk-signature deduplication: strongly down-weight repeated clean audits of identical IR profile.
+    if audited_sigs is not None and matched:
+        sig_key = (risk_signature(program, matched), tool)
+        if sig_key in audited_sigs:
+            prob *= 0.15
+
     if rng.random() >= prob:
         return False, ""
-    tool = rng.choices(SANITIZER_TOOLS, weights=_TOOL_WEIGHTS, k=1)[0]
     return True, tool
 
 
@@ -114,7 +252,6 @@ def _extract_frames(lines: list) -> list:
     for line in lines:
         low = line.lower()
         if "by thread" in low:
-            # e.g. "by thread (0,0,0) in block (0,0,0) in kernel_name" or "by thread (0,0,0) in block (0,0,0)"
             parts = line.rsplit(" in ", 1)
             if len(parts) == 2:
                 cand = parts[1].strip()
@@ -179,7 +316,6 @@ def parse_sanitizer_output(output: str, tool: str) -> list:
         if not any(h in header.lower() for h in _VIOLATION_HEADERS):
             continue
         frames = _extract_frames(blk)
-        # Require an explicit non-library GPU kernel frame to avoid PyTorch/CUB false positives.
         dsl_frames = [f for f in frames if not _is_library_frame(f)]
         if not dsl_frames:
             continue

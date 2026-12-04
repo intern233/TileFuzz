@@ -233,6 +233,64 @@ class Oracle:
             except OSError:
                 pass
 
+    def test_self_diff(self, program: SliceProgram, peer: SliceProgram, axis: str, strict_bitwise: bool) -> Optional[BugReport]:
+        """Run metamorphic same-backend self-differential check on identical (rich IEEE-754) GPU inputs."""
+        from tilefuzz.diff_oracle import build_self_diff_bundle
+        from tilefuzz.slices import slice_origin
+
+        code_a, code_b, driver, rich_fp = build_self_diff_bundle(program, peer, axis, strict_bitwise, self.config)
+        options = dict(self.backend_impl.execution_options())
+        scratch = tempfile.mkdtemp(prefix="tilefuzz_sdiff_")
+        options["env"] = dict(options.get("env", os.environ), TMPDIR=scratch)
+        try:
+            with open(os.path.join(scratch, "prog_a.py"), "w", encoding="utf-8") as fa:
+                fa.write(code_a)
+            with open(os.path.join(scratch, "prog_b.py"), "w", encoding="utf-8") as fb:
+                fb.write(code_b)
+            driver_path = os.path.join(scratch, "driver.py")
+            with open(driver_path, "w", encoding="utf-8") as fd:
+                fd.write(driver)
+            result = run_isolated(
+                self.backend_impl.execution_command(driver_path),
+                timeout=min(120.0, self._timeout(program) * 2.0),
+                **options,
+            )
+            if result.returncode == 0:
+                return None
+            err = _process_error(result)
+            # Only report confirmed differential output mismatches (ignore clean peer rejections / compile crashes).
+            if "TILESMITH_REJECTED=" in err or "WRONG RESULT: self_diff(" not in err:
+                return None
+            root_cause = "self_diff_mismatch"
+            loc = f"self_diff:{axis.split(':', 1)[0]}"
+            origin = f"{slice_origin(program)} diff={axis}"
+            bucket, key = failure_bucket(err, root_cause, location=loc, origin=origin)
+            params, dtype, compute_kind = self._meta(program)
+            params["self_diff"] = {"axis": axis, "rich_fp": rich_fp, "peer": peer.to_dict()}
+            combined_code = (
+                f"# --- SELF-DIFFERENTIAL REPRODUCER (axis={axis}, rich_fp={rich_fp}) ---\n"
+                f"# Save prog_a.py (target) and prog_b.py (peer) alongside driver.py\n"
+                + code_a
+                + "\n# === PEER PROGRAM ===\n"
+                + code_b
+            )
+            return BugReport(
+                bug_type=BugType.WRONG_RESULT,
+                error_message=_bounded(err),
+                params=params,
+                dtype=dtype,
+                compute_kind=compute_kind,
+                generated_code=combined_code,
+                root_cause=root_cause,
+                location=loc,
+                failure_bucket=bucket,
+                failure_key=key,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
     def _failure(self, program: SliceProgram, code: str, error_msg: str) -> BugReport:
         from tilefuzz.slices import slice_origin
 

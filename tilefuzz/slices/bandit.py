@@ -369,3 +369,158 @@ class DiscoveryBandit:
         for name, arm_data in (data.get("arms") or {}).items():
             bandit.arms[name] = ArmStats.restore(arm_data)
         return bandit
+
+
+class ContextualDiscoveryBandit:
+    """Hierarchical Empirical-Bayes contextual bandit with partial pooling (Pillar 9).
+
+    Models conditional discovery rates theta_{c, a} for (context c, arm a) pairs
+    (e.g., slice x transform or slice x target) by shrinking each conditional Beta
+    posterior toward the marginal DiscoveryBandit posterior mean p_marg(a) with a
+    Jeffreys shape floor (alpha0=0.5). Cold (c, a) pairs inherit the marginal rate
+    with zero cold-start curse of dimensionality, while active pairs rapidly adapt
+    to context-specific bug veins and decay when saturated.
+    """
+
+    def __init__(
+        self,
+        arms=(),
+        alpha0: float = 0.5,
+        p_floor: float = 0.005,
+        min_seconds: float = 0.2,
+        gamma: float = 0.985,
+        idle_gamma: float = 0.99,
+        warmup: int = 1,
+        marg_weight: float = 0.7,
+    ):
+        self.marginal = DiscoveryBandit(
+            arms=arms,
+            alpha0=alpha0,
+            p_floor=p_floor,
+            min_seconds=min_seconds,
+            gamma=gamma,
+            idle_gamma=idle_gamma,
+            warmup=warmup,
+        )
+        self.cond = {}  # (context, arm) -> ArmStats
+        self.marg_weight = float(marg_weight)
+
+    @property
+    def arms(self):
+        return self.marginal.arms
+
+    @property
+    def step(self):
+        return self.marginal.step
+
+    def _cond_posterior_params(self, context: str, name: str, mode, calibrator: NoveltyCalibrator):
+        m = self.marginal
+        ma, mb, m_cost = m._posterior_params(name, mode, calibrator)
+        p_marg = ma / (ma + mb)
+        c_arm = self.cond.get((context, name))
+        if c_arm is None or c_arm.tests <= 0:
+            return ma, mb, m_cost
+
+        u_proxy = c_arm.unseen_proxy()
+        p_proxy = m._prior_bug_prob(c_arm, mode, calibrator, u_proxy) if calibrator.has_bug_signal() else p_marg
+        p_prior = self.marg_weight * p_marg + (1.0 - self.marg_weight) * p_proxy
+        p_eff = min(0.5, max(m.p_floor, p_prior))
+        beta_prior = m.alpha0 * (1.0 - p_eff) / p_eff
+
+        idle = max(0, m.step - c_arm.last_step)
+        idle_w = m.idle_gamma**idle if idle > 0 else 1.0
+        n_eff = c_arm.disc_n * idle_w
+        s_eff = min(n_eff, c_arm.disc_bugs * idle_w)
+
+        alpha = m.alpha0 + s_eff
+        beta = max(m.alpha0, beta_prior + max(0.0, n_eff - s_eff))
+        cost = max(c_arm.seconds if c_arm.seconds > 0 else m_cost, m.min_seconds)
+        return alpha, beta, cost
+
+    def expected_rate(self, context: str, name: str, mode, calibrator: NoveltyCalibrator) -> float:
+        alpha, beta, cost = self._cond_posterior_params(context, name, mode, calibrator)
+        return (alpha / (alpha + beta)) / cost
+
+    def choose(self, context: str, eligible, mode_of, calibrator: NoveltyCalibrator, rng=random) -> str:
+        candidates = list(eligible)
+        if not candidates:
+            raise ValueError("ContextualDiscoveryBandit.choose called with no eligible arms")
+        if len(candidates) == 1:
+            return candidates[0]
+        # Marginal warmup ensures every global arm is explored before contextual specialization.
+        if self.marginal.warmup > 0:
+            cold = [n for n in candidates if self.marginal.arms.setdefault(n, ArmStats()).tests < self.marginal.warmup]
+            if cold:
+                min_t = min(self.marginal.arms[n].tests for n in cold)
+                least = [n for n in cold if self.marginal.arms[n].tests == min_t]
+                return rng.choice(least)
+        best_arm, best_score = candidates[0], -1.0
+        for name in candidates:
+            mode = mode_of(name) if callable(mode_of) else mode_of
+            alpha, beta, cost = self._cond_posterior_params(context, name, mode, calibrator)
+            score = rng.betavariate(alpha, beta) / cost
+            if score > best_score:
+                best_arm, best_score = name, score
+        return best_arm
+
+    def observe(
+        self,
+        context: str,
+        name: str,
+        seconds: float,
+        bug_species_id=None,
+        proxy_features=None,
+        mode: str = "exec",
+    ) -> None:
+        self.marginal.observe(name, seconds, bug_species_id, proxy_features, mode=mode)
+        self.cond.setdefault((context, name), ArmStats()).observe(
+            seconds, bug_species_id, proxy_features, mode=mode, step=self.marginal.step, gamma=self.marginal.gamma
+        )
+
+    def stats(self, mode_of, calibrator: NoveltyCalibrator) -> dict:
+        out = self.marginal.stats(mode_of, calibrator)
+        # Attach top active contextual pairs for research telemetry.
+        top_ctx = sorted(
+            ((ctx, arm, st) for (ctx, arm), st in self.cond.items() if st.tests >= 3),
+            key=lambda item: (len(item[2].bug_species), item[2].disc_bugs, item[2].tests),
+            reverse=True,
+        )[:12]
+        out["_contextual_top"] = [
+            {
+                "context": ctx,
+                "arm": arm,
+                "tests": st.tests,
+                "bug_species": len(st.bug_species),
+                "disc_bugs": round(st.disc_bugs, 3),
+                "expected_rate": round(
+                    self.expected_rate(ctx, arm, mode_of(arm) if callable(mode_of) else mode_of, calibrator), 5
+                ),
+            }
+            for ctx, arm, st in top_ctx
+        ]
+        return out
+
+    def snapshot(self) -> dict:
+        data = self.marginal.snapshot()
+        data["marg_weight"] = self.marg_weight
+        data["cond"] = {f"{ctx}|{arm}": st.snapshot() for (ctx, arm), st in self.cond.items()}
+        return data
+
+    @classmethod
+    def restore(cls, data: dict) -> "ContextualDiscoveryBandit":
+        # Backward-compatible with flat DiscoveryBandit snapshots (missing 'cond').
+        cb = cls(
+            alpha0=data.get("alpha0", 0.5),
+            p_floor=data.get("p_floor", 0.005),
+            min_seconds=data.get("min_seconds", 0.2),
+            gamma=data.get("gamma", 0.985),
+            idle_gamma=data.get("idle_gamma", 0.99),
+            warmup=data.get("warmup", 1),
+            marg_weight=data.get("marg_weight", 0.7),
+        )
+        cb.marginal = DiscoveryBandit.restore(data)
+        for key, st_data in (data.get("cond") or {}).items():
+            if "|" in key:
+                ctx, arm = key.split("|", 1)
+                cb.cond[(ctx, arm)] = ArmStats.restore(st_data)
+        return cb

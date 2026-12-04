@@ -32,7 +32,8 @@ class Config:
     cross_dsl: bool = True
     cross_dsl_backends: Tuple[str, ...] = () # empty = all other installed DSLs
     localize: bool = True
-    sanitizer_prob: float = 0.0              # >0: selective compute-sanitizer audit on passing exec tests
+    sanitizer_prob: float = 0.0              # >0: IR-guided compute-sanitizer audit on passing exec tests
+    self_diff_prob: float = 0.0              # >0: metamorphic same-backend self-differential oracle on rich IEEE-754 inputs
 
     # Execution timeouts and persistence.
     compile_timeout: float = 60.0            # seconds per compiled variant

@@ -60,7 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--sanitizer-prob",
         type=float,
         default=0.0,
-        help="Base probability of secondary compute-sanitizer audit on passing executable tests (0 = off).",
+        help="Base probability of IR-guided compute-sanitizer audit on passing executable tests (0 = off).",
+    )
+    parser.add_argument(
+        "--self-diff-prob",
+        type=float,
+        default=0.0,
+        help="Probability of metamorphic same-backend self-differential check on rich IEEE-754 inputs (0 = off).",
     )
 
     # Execution & persistence
@@ -153,6 +159,7 @@ def main(argv=None) -> int:
         cross_dsl_backends=_parse_csv(args.cross_dsl_backends),
         localize=not args.no_localize,
         sanitizer_prob=args.sanitizer_prob,
+        self_diff_prob=args.self_diff_prob,
         compile_timeout=args.compile_timeout,
         execute_timeout=args.execute_timeout,
         save_passed_code=args.save_passed_code,

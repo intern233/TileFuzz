@@ -236,7 +236,8 @@ _SLICE_AMD = {'none': ({}, {}), 'nobuffer': ({'use_buffer_ops': False}, {}),
               'async': ({'use_async_copy': True}, {}), 'coexec': ({'use_coexec_scheduler': True}, {}),
               'expert': ({'use_expert_scheduling': True}, {}), 'scalarize': ({'scalarize_packed_fops': True}, {}),
               'waves2': ({}, {'waves_per_eu': 2}), 'nonk16': ({}, {'matrix_instr_nonkdim': 16}),
-              'nonk32': ({}, {'matrix_instr_nonkdim': 32}), 'kpack2': ({}, {'kpack': 2})}
+              'nonk32': ({}, {'matrix_instr_nonkdim': 32}), 'kpack2': ({}, {'kpack': 2}),
+              'wgp_cu': ({}, {'wgp_cu_mode': 'cu'}), 'coop_hip': ({}, {'launch_cooperative_grid': True})}
 
 
 def _slice_reject(exc):
@@ -308,7 +309,14 @@ def _slice_target(name, backend, amd='none'):
         triton.runtime.driver.active.get_current_target = lambda: target
         # Options another vendor's backend lacks (maxnreg on HIP) are dropped.
         known = set(make_backend(target).parse_options({}).__dict__)
-        knobs, options = _SLICE_AMD[amd] if kind == 'hip' else ({}, {})
+        knobs, options = {}, {}
+        if kind == 'hip' and amd and amd != 'none':
+            for part in str(amd).split('+'):
+                part = part.strip()
+                if part and part != 'none' and part in _SLICE_AMD:
+                    k_part, o_part = _SLICE_AMD[part]
+                    knobs.update(k_part)
+                    options.update(o_part)
         for knob, value in knobs.items():
             setattr(triton.knobs.amd, knob, value)
         run = JITFunction.run

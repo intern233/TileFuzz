@@ -21,7 +21,7 @@ SIMPLEST = {
     'clear_accum': 0, 'op': 'add', 'blocks': 1, 'slots': 16, 'contention': 'mod', 'mask': 0,
     'sem': 'relaxed', 'in_dt': 'f32', 'via': 'none', 'mix': 'wide', 'rows': 1, 'mode': 'rtne', 'block': 128,
     'cfg_occupancy': 0, 'cfg_ctas': 1, 'cfg_worker_warps': 0, 'cfg_pdl': 'none', 'cfg_static': 0,
-    'cfg_emi': 'none', 'cfg_opt_extra': 'none', 'cfg_pass2': 'none', 'opt': 3, 'lat': 0, 'tma': 'auto',
+    'cfg_emi': 'none', 'cfg_opt_extra': 'none', 'cfg_pass2': 'none', 'cfg_amd2': 'none', 'opt': 3, 'lat': 0, 'tma': 'auto',
     'split': 1, 'tloop': 1, 'promote': 0, 'scalars': 0,
     'causal': 0, 'qtail': 0, 'ktail': 0, 'nnz': 1, 'bound': 'full', 'kmode': 'trans', 'pmode': 'cast',
     'amode': 'scale', 'div': 'ieee',
@@ -29,7 +29,7 @@ SIMPLEST = {
 # Cheap, rarely essential knobs first; the operation-defining ones last.
 # Conversions are reset front to back: a reset step's conversion moves to
 # the next step, then to the output store, where one conversion remains.
-ORDER = ('cfg_target', 'cfg_emi', 'cfg_amd', 'cfg_pass2', 'cfg_pass', 'cfg_opt_extra', 'cfg_maxnreg',
+ORDER = ('cfg_target', 'cfg_emi', 'cfg_amd2', 'cfg_amd', 'cfg_pass2', 'cfg_pass', 'cfg_opt_extra', 'cfg_maxnreg',
          'cfg_fusion', 'cfg_stages', 'cfg_ftz',
          'cfg_occupancy', 'cfg_ctas', 'cfg_worker_warps', 'cfg_pdl', 'cfg_static', 'pair', 'warps2', 'threads2',
          'opt2', 'opt', 'lat', 'tma',
@@ -182,11 +182,17 @@ def signature(program):
 
 
 def matches(params, kept):
-    """True when `params` matches every knob in `kept` (treating cfg_pass/cfg_pass2 symmetrically)."""
-    pass_set = {params.get('cfg_pass', 'none'), params.get('cfg_pass2', 'none')} - {'none', None}
+    """True when `params` matches every knob in `kept` (symmetric on cfg_pass/cfg_pass2 and cfg_amd/cfg_amd2)."""
+    from .knob_schema import SYMMETRIC_KNOB_PAIRS
+
+    sym_sets = {}
+    for a, b in SYMMETRIC_KNOB_PAIRS:
+        vals = {params.get(a, 'none'), params.get(b, 'none')} - {'none', None}
+        sym_sets[a] = vals
+        sym_sets[b] = vals
     for k, v in kept.items():
-        if k in ('cfg_pass', 'cfg_pass2') and v not in ('none', None):
-            if v not in pass_set:
+        if k in sym_sets and v not in ('none', None):
+            if v not in sym_sets[k]:
                 return False
         elif params.get(k) != v:
             return False

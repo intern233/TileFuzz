@@ -12,10 +12,12 @@ Modes (cfg_emi):
   - 'dead_else'   : inject an SSA-phi / dead-else branch (tl.where / ct.zeros / T.clear)
   - 'opaque_loop' : wrap compute body in a runtime-opaque 1-trip loop
   - 'if_and_loop' : combine dead_else + opaque_loop
+  - 'switch_cfg'  : block-uniform 3-way CFG diamond via `(pid * pid + 1) % 3` in {1, 2} (never 0),
+                    stressing SimplifyCFG switch formation, struct-PHI splitting, and CFG layout merging
 """
 import ast
 
-EMI_MODES = ("none", "opaque_if", "dead_else", "opaque_loop", "if_and_loop")
+EMI_MODES = ("none", "opaque_if", "dead_else", "opaque_loop", "if_and_loop", "switch_cfg")
 
 _TL_DECL_CALLS = frozenset((
     "alloc_fragment",
@@ -116,10 +118,34 @@ def _rewrite_triton_or_cutile(code: str, mode: str, backend: str) -> str:
         if any("_emi_" in ln for ln in body_lines):
             continue
 
-        # Build dead-else injection inside body_lines if requested.
+        # Build dead-else or multi-branch switch-CFG injection inside body_lines.
+        want_switch = mode == "switch_cfg"
         want_dead = mode in ("dead_else", "if_and_loop")
         want_if = mode == "opaque_if"
         want_loop = mode in ("opaque_loop", "if_and_loop") and not _has_return(fn)
+
+        if want_switch:
+            load_stmt = next((s for s in fn.body if _is_load_assign(s, mod)), None)
+            if load_stmt is not None and load_stmt.end_lineno is not None:
+                var = _is_load_assign(load_stmt, mod)
+                rel = load_stmt.end_lineno - start_idx
+                if backend == "triton":
+                    b2 = f"{pad}    {var} = tl.where(_emi_k > 0, {var}, {var})"
+                    b0 = f"{pad}    {var} = tl.where(_emi_k == 0, {var}, {var})"
+                else:
+                    b2 = f"{pad}    {var} = {var}"
+                    b0 = f"{pad}    {var} = ct.zeros({var}.shape, dtype={var}.dtype)"
+                ladder = [
+                    f"{pad}if _emi_k == 1:",
+                    f"{pad}    {var} = {var}",
+                    f"{pad}elif _emi_k == 2:",
+                    b2,
+                    f"{pad}else:",
+                    b0,
+                ]
+                body_lines = body_lines[:rel] + ladder + body_lines[rel:]
+            else:
+                body_lines = [f"{pad}if _emi_k != 0:"] + _indent_lines(body_lines, 4)
 
         if want_dead:
             load_stmt = next((s for s in fn.body if _is_load_assign(s, mod)), None)
@@ -150,10 +176,16 @@ def _rewrite_triton_or_cutile(code: str, mode: str, backend: str) -> str:
         if want_if:
             body_lines = [f"{pad}if _emi_c:"] + _indent_lines(body_lines, 4)
 
-        prelude = [
-            f"{pad}_emi_bid = {bid_expr}",
-            f"{pad}_emi_c = (_emi_bid * _emi_bid + 1) > 0",
-        ]
+        if want_switch:
+            prelude = [
+                f"{pad}_emi_bid = {bid_expr}",
+                f"{pad}_emi_k = (_emi_bid * _emi_bid + 1) % 3",
+            ]
+        else:
+            prelude = [
+                f"{pad}_emi_bid = {bid_expr}",
+                f"{pad}_emi_c = (_emi_bid * _emi_bid + 1) > 0",
+            ]
         lines[start_idx:end_idx] = prelude + body_lines
 
     return "\n".join(lines) + ("\n" if code.endswith("\n") else "")
@@ -270,11 +302,19 @@ def _rewrite_tilelang(code: str, mode: str) -> str:
 
         cond = f"(({bid} * {bid}) + 1) > 0"
         clearable = _first_tl_clearable_buf(body[:split])
+        want_switch = mode == "switch_cfg"
         want_loop = mode in ("opaque_loop", "if_and_loop") and not _has_tl_ws_or_return(tail)
         want_dead = mode in ("dead_else", "if_and_loop")
         want_if = mode in ("opaque_if", "dead_else", "if_and_loop")
 
         transformed = list(tail_lines)
+        if want_switch:
+            # ((bid * bid) + 1) % 3 is always 1 or 2 (never 0) -> nested CFG branch without duplicating body.
+            k_expr = f"((({bid} * {bid}) + 1) % 3)"
+            wrapped = [f"{pad}if {k_expr} > 0:"] + _indent_lines(transformed, 4)
+            if clearable:
+                wrapped += [f"{pad}elif {k_expr} == 0:", f"{pad}    T.clear({clearable})"]
+            transformed = wrapped
         if want_loop:
             transformed = [f"{pad}for _emi_i in T.serial(T.if_then_else({cond}, 1, 0)):"] + _indent_lines(
                 transformed, 4

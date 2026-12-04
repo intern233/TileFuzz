@@ -68,6 +68,57 @@ def declared_triton_cuda_options():
 
 
 @functools.lru_cache(maxsize=None)
+def declared_triton_hip_options():
+    """Field names of HIPOptions in installed Triton, or None."""
+    spec = importlib.util.find_spec("triton")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    path = Path(next(iter(spec.submodule_search_locations))) / "backends" / "amd" / "compiler.py"
+    try:
+        tree = ast.parse(path.read_text())
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "HIPOptions":
+            fields = set()
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    fields.add(item.target.id)
+                elif isinstance(item, ast.Assign):
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            fields.add(t.id)
+            return frozenset(fields)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def declared_triton_knobs(section: str = "amd"):
+    """Field names of `<section>_knobs` in installed Triton `knobs.py`, or None."""
+    spec = importlib.util.find_spec("triton")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    path = Path(next(iter(spec.submodule_search_locations))) / "knobs.py"
+    try:
+        tree = ast.parse(path.read_text())
+    except (OSError, SyntaxError):
+        return None
+    target_cls = f"{section}_knobs"
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == target_cls:
+            fields = set()
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    fields.add(item.target.id)
+                elif isinstance(item, ast.Assign):
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            fields.add(t.id)
+            return frozenset(fields)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
 def declared_cutile_options():
     """Field names of CompilerOptions in installed cuda.tile, or None."""
     try:

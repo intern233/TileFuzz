@@ -37,6 +37,22 @@ Inspecting live 2.32h telemetry from Iteration 1 (`v2`) uncovered three concrete
 5. **Pillar 6 — Selective `compute-sanitizer` Secondary Oracle** ([sanitizer.py](tilefuzz/sanitizer.py), `--sanitizer-prob`):
    - Audits passing executable kernels selectively under `memcheck`, `synccheck`, `initcheck`, and `racecheck` (~7.1s/audit on cached kernels), filtering out all PyTorch/ATen/CUB/cuBLAS frames so only DSL kernel violations are reported (verified 12/12 clean across all 3 DSLs × 4 tools on `sm_89`).
 
+### Iteration 3 (Pillars 7–10: Oracle, Scheduling & Schema Generalization)
+Directly addressing the structural limitations identified in Iteration 2 (random sanitizer sampling, dyadic-only exact oracles, context-blind independent bandits, and manual per-slice compiler knob wiring):
+1. **Pillar 7 — Lowered-IR-Guided Hardware Sanitizer Verification** ([sanitizer.py](tilefuzz/sanitizer.py), [fuzzer.py](tilefuzz/fuzzer.py)):
+   - Replaces blind random tool sampling with a lightweight risk scorer `lowering_risk_profile(program, lowering)` over observed PTX/IR/CUDA lowering tokens (`cp.async`, `ldmatrix`, `mma`, `bar.sync`, `shfl`, `cast:uint4`, `atom`, `local_alloc`, `buf_dyn_shmem`) plus compiler-transform modifiers.
+   - Scales audit probability proportionally to hardware-fault risk, boosts novel lowering paths (`1.4×`), routes each audit to the matching tool (`racecheck` / `synccheck` / `memcheck` / `initcheck`), and de-duplicates already-clean `(risk_signature, tool)` profiles (`0.15×`).
+2. **Pillar 8 — Metamorphic Same-Backend Self-Differential Oracle on Rich IEEE-754 Inputs** ([diff_oracle.py](tilefuzz/diff_oracle.py), [oracle.py](tilefuzz/oracle.py), `--self-diff-prob`):
+   - Breaks the dyadic-integer input restriction without needing a bit-exact Python reference: given a passing native program $P$, automatically derives a semantics-preserving same-backend peer $P_{\text{peer}}$ along Tile-EMI (`cfg_emi`), TileLang pass bundles (`cfg_pass`/`cfg_pass2`), cuTile `worker_warps`/`occupancy`/`opt:k>0`, or Triton `cfg_opt_extra`/`maxnreg`/`stages` (never toggling `cfg_fusion` or `cfg_ftz`).
+   - Executes both in one isolated subprocess; for pure floating-point deterministic kernels (no integer/floor/`select`/`argmax` discontinuities), hooks `_slice_values` to inject full-mantissa non-dyadic IEEE-754 inputs + `±0.0` + near-subnormals (`1e-4`, `6.1e-5`), checking exact NaN/Inf agreement and FMA-aware tolerances (verified **15/15 PASS, 0% false positives** across all 3 DSLs on `sm_89`).
+3. **Pillar 9 — Hierarchical Contextual Empirical-Bayes Bandit & Bug-Core Boundary Mutation** ([bandit.py](tilefuzz/slices/bandit.py), [scheduler.py](tilefuzz/slices/scheduler.py)):
+   - Upgrades `target_bandit` and `transform_bandit` to `ContextualDiscoveryBandit`, partially pooling conditional `(slice, arm)` Beta posteriors toward the marginal `DiscoveryBandit` posterior mean with Jeffreys floor ($\alpha_0 = 0.5$) and idle-age restoration — allowing slice-specific specialization (e.g., `pipeline × emi_and_opt`, `strided × sm100`) without fragmenting cold-start statistics.
+   - Adds a 5th scheduling strategy, **`mutate_core_boundary`**, which pins $|C|-1$ knobs of a minimized/soft bug core $C$ and perturbs 1 core knob away from $C$ (escaping quarantine at Hamming distance 1 inside the same fault neighborhood).
+4. **Pillar 10 — Declarative Auto-Introspected Knob Schema, AMD Pairwise Option Composition & Multi-Branch `switch_cfg` EMI** ([knob_schema.py](tilefuzz/slices/knob_schema.py), [inspect_dsl.py](tilefuzz/backends/inspect_dsl.py), [optspace.py](tilefuzz/slices/optspace.py), [emi.py](tilefuzz/slices/emi.py)):
+   - Unifies shared compiler knobs behind a declarative `KnobSpec` registry (`COMMON_KNOB_SCHEMAS`) + AST introspection (`PassConfigKey`: 63→44 safe; Triton `CUDAOptions`/`HIPOptions`/knobs: 28+25→24 safe; cuTile `CompilerOptions`: 4→3 safe).
+   - Extends Triton AMD compilation from single-option `cfg_amd` to orthogonal conflict-free **pairwise `cfg_amd + cfg_amd2`** (`kpack2+nonk32`, `coexec+nobuffer`, `coop_hip+smallrange`, plus RDNA-gated `wgp_cu` on `gfx1100`, verified 4/4 on `sm_89` compile-only) and excludes `ctas2` from `gluon` (`ctas_per_cga=1`).
+   - Adds a 6th Tile-EMI mode, **`switch_cfg`**, using the block-uniform number-theoretic invariant `(bid * bid + 1) % 3 ∈ {1, 2}` (never `0`) to form 3-way multi-branch `if/elif/else` diamonds (verified 9/9 PASS across TileLang, Triton, and cuTile on `sm_89`).
+
 ---
 
 ## 3. Controlled Empirical Evaluation on `sm_89`
