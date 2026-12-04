@@ -8,5 +8,6 @@ build/
 dist/
 results/
 localized/
+report/
 .DS_Store
 *.tmp
