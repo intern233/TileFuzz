@@ -7,18 +7,21 @@
 ## 核心设计
 
 1. **解耦的特征切片架构（`tilefuzz/slices/`）**
-   - 内置 29 个特征切片（`cast`、`gemm`、`attention`、`attnbwd`、`schedule`、`layout`、`loop`、`memory`、`atomic`、`moe`、`linattn`、`decode`、`bsparse`、`conv`、`gmm`、`wspec`、`pyfront`、`gluon`、`tlayout`、`warp`、`thread`、`dynshape`、`compose`、`scaled`、`reduce`、`scan`、`round`、`math`、`edge`），每个切片将离散旋钮空间解耦为**语义旋钮**（数据类型、算子、形状、数值域）与**降级/调度旋钮**（线程/Warp 数、流水线级数、Pass 开关、目标架构）。
+   - 内置 32 个特征切片（原 29 个核心/特性切片 + **`special`** IEEE-754/整数边界值切片、**`strided`** 非连续步长视图切片、**`pipeline`** 多阶段生产者-消费者融合流水线切片），每个切片将离散旋钮空间解耦为**语义旋钮**与**降级/调度旋钮**。
+   - **AST 自动内省编译选项组合（`tilefuzz/slices/optspace.py`）**：运行时静态解析已安装 DSL 的 `PassConfigKey` / `CUDAOptions` / `CompilerOptions`，自动构造无冲突的成对 Pass 组合（TileLang `cfg_pass` + `cfg_pass2`、Triton `cfg_opt_extra`、cuTile `cfg_worker_warps`/`cfg_ctas`）。
+   - **块内一致 GPU Tile-EMI 等价变异器（`tilefuzz/slices/emi.py`）**：基于块级一致不变量 `(pid * pid + 1) > 0` 向三家 DSL 内核注入运行时不可知死分支与单次循环，在不引入 Warp 内分支发散且保持跨 DSL Twin 语义完全等价的前提下深度压测 CFG/活性分析优化。
    - 通过不动点**合法化（`Slice.legalize`）**自动消解跨旋钮约束，使生成程序“构造即合法”，避免大量无效用例被前端直接拒收。
    - 支持单卡多目标编译，在单一 GPU 宿主机上即可触发 `sm_75`/`sm_80`/`sm_90`/`sm_100`/`sm_120` 以及 AMD `gfx90a`/`gfx942`/`gfx950`/`gfx1100` 的编译与降级路径。
 
-2. **精确构造差分 Oracle（`tilefuzz/slices/runtime.py`、`tilefuzz/oracle.py`）**
-   - 输入从精确二进网格（$k \cdot 2^{-f}$）采样，合法化阶段全程跟踪数值域，保证 CPU `float64` 参考实现与 GPU 执行结果**逐位一致（0 ULP）**，无需猜测浮点误差阈值。
+2. **精确构造差分与硬件消毒器双 Oracle（`tilefuzz/slices/runtime.py`、`tilefuzz/oracle.py`、`tilefuzz/sanitizer.py`）**
+   - 输入从精确二进网格（$k \cdot 2^{-f}$）或 `special` 切片的精确 IEEE-754 特殊值位型采样，合法化阶段全程跟踪数值域，保证 CPU `float64` 参考实现与 GPU 执行结果**逐位一致（0 ULP）**。
    - 每个测试脚本自动校验输出越界金丝雀（`GUARD = 64`）、重复执行确定性（同一配置连跑 2 次）以及成对启动配置一致性（如不同 `num_warps`、`threads` 或 `opt_level`）。
+   - 可选的**选择性 `compute-sanitizer` 二次 Oracle（`--sanitizer-prob`）**对通过功能校验的可执行内核按概率运行 `memcheck`/`synccheck`/`initcheck`/`racecheck`，严格过滤 PyTorch/ATen/CUB/cuBLAS 栈帧，以零误报捕获静默访存越界与数据竞争。
    - 所有测试都在独立 POSIX 进程组子进程中运行，配备私有 `TMPDIR` 与超时强杀清理机制。
 
 3. **反馈驱动调度（`tilefuzz/slices/scheduler.py`、`tilefuzz/slices/bandit.py`）**
-   - `--scheduler stads`（默认）：跨切片采用 STADS / Good-Turing 单位时间期望发现率调度，切片内采用 AETG 贪心旋钮对覆盖，并结合 Zest/FairFuzz 稀有度加权对通过测试的底层编译特征种子（PTX 指令、TTGIR 算子、CUDA 内建函数）进行变异。
-   - `--scheduler bayesian`（实验性）：代价感知贝叶斯发现率 Thompson Sampling，将切片选择、生成动作（`aetg` / `mutate_seed` / `mutate_interesting`）与编译目标统一到同一个统计目标（每 GPU 秒期望发现的新 bug 物种数）。
+   - `--scheduler stads`（默认）：跨切片采用 STADS / Good-Turing 单位时间期望发现率调度，切片内采用 AETG 贪心旋钮对覆盖，并结合 Zest/FairFuzz 稀有度加权对通过测试的底层编译特征种子进行变异。
+   - `--scheduler bayesian`：面向稀疏缺陷场景的 Jeffreys 稳定化非平稳折扣经验贝叶斯 Thompson Sampling，在 5 个层级（切片、含 `crossover` 的生成策略、`exec`/`compile_only` 执行模式、目标架构、EMI/编译选项压测模式）上统一优化每 GPU 秒新 bug 发现率，配合空闲方差恢复防饥饿、逆频次二元对+三元核心交互新颖度打分以及对称/跨切片/软核心隔离机制。
    - `--scheduler uniform`：均匀随机采样基线，用于受控消融实验。
 
 4. **闭环分诊、自动最小化、跨 DSL Twin 与分层定位**
@@ -32,7 +35,7 @@
 核心框架与 CPU 单元测试仅依赖 Python 3.10+ 标准库；GPU 端到端测试需安装 PyTorch（CUDA）以及至少一个目标 DSL（`tilelang`、`triton` 或 `cuda-tile`）。
 
 ```bash
-# 运行纯 CPU 单元测试（覆盖全部 29 个切片 × 所有支持后端）
+# 运行纯 CPU 单元测试（覆盖全部 32 个切片 × 所有支持后端）
 python3 -B -m unittest discover -s tests -v
 
 # 查看各后端支持的特征切片列表
@@ -43,10 +46,10 @@ python3 main.py --backend cutile   --list-slices
 # 导出单个独立测试脚本用于检查（纯 CPU）
 python3 main.py --backend triton --slices gemm --dump
 
-# 启动 GPU 模糊测试
-python3 main.py --backend tilelang -n 500 --seed 42 -o results
-python3 main.py --backend triton   -n 500 --seed 42 --scheduler bayesian -o results
-python3 main.py --backend cutile   -n 500 --seed 42 -o results
+# 启动 GPU 模糊测试（推荐开启贝叶斯调度器与选择性 compute-sanitizer 二次校验）
+python3 main.py --backend tilelang -n 500 --seed 42 --scheduler bayesian --sanitizer-prob 0.05 -o results
+python3 main.py --backend triton   -n 500 --seed 42 --scheduler bayesian --sanitizer-prob 0.05 -o results
+python3 main.py --backend cutile   -n 500 --seed 42 --scheduler bayesian --sanitizer-prob 0.05 -o results
 
 # 断点续跑已有实验
 python3 main.py --resume results/<campaign_dir> -n 500
@@ -89,16 +92,18 @@ TileFuzz/
 │   ├── program.py               # SliceProgram IR（扁平合法化旋钮赋值）
 │   ├── fuzzer.py                # 主循环（调度、最小化、跨 DSL Twin、定位与落盘）
 │   ├── oracle.py                # 隔离子进程执行与错误分类
+│   ├── sanitizer.py             # 选择性 compute-sanitizer 二次 Oracle（仅归因 DSL 内核）
 │   ├── triage.py                # 诊断归一化、分桶与 Good-Turing/Chao1 估计
 │   ├── backends/                # 后端适配、报错分类、AST 旋钮检查、CUDA 12 ptxas 兼容垫片
-│   ├── slices/                  # 共享切片框架 + 29 个特征切片 + STADS/Bayesian 调度器
+│   ├── slices/                  # 共享切片框架 + 32 个特征切片 + EMI/optspace + STADS/Bayesian 调度器
 │   └── localize/                # 编译层探针、归因推断与 REPORT.md 渲染
 ├── tools/                       # 离线定位、跨 DSL 语义统计与机制先验转换工具
 ├── docs/                        # 跨 DSL 语义对齐与分层定位说明文档
-├── tests/                       # 纯 CPU 单元测试套件
+├── tests/                       # 纯 CPU 单元测试套件（26 个测试）
 ├── README.md                    # 英文说明文档
 ├── README_CN.md                 # 中文说明文档（本文件）
+├── RESEARCH_OPTIMIZATION_REPORT.md # 6 大科研优化支柱、sm_89 对比评估与新发现 bug 清单
 └── POTENTIAL_ISSUES.md          # 工程与方法论潜在问题审计清单
 ```
 
-关于手工切片代码量、调度器随机性与超参数、代理覆盖率局限、Oracle 边界以及分诊/定位注意事项的坦诚评估，请参阅 [POTENTIAL_ISSUES.md](POTENTIAL_ISSUES.md)。
+关于 6 大科研优化支柱、`sm_89` 受控对比实验与新捕获的编译器缺陷，请参阅 [RESEARCH_OPTIMIZATION_REPORT.md](RESEARCH_OPTIMIZATION_REPORT.md)；关于剩余工程与方法论局限的坦诚评估，请参阅 [POTENTIAL_ISSUES.md](POTENTIAL_ISSUES.md)。

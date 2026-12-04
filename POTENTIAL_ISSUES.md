@@ -6,10 +6,10 @@ This document is a candid technical audit of TileFuzz's current design and imple
 
 ## 1. Handwritten Per-Slice Emitters, Legalizers, and Diagnostic Rules
 
-### 1.1 Code-size reality across the 29 feature slices
+### 1.1 Code-size reality across the 32 feature slices
 TileFuzz separates shared fuzzing infrastructure from domain-specific feature slices:
-- **Shared slice framework** (`base.py`, `chain.py`, `dtypes.py`, `runtime.py`, `scheduler.py`, `bandit.py`, `minimize.py`, `twin.py`, `mechanisms.py`, `__init__.py`, `schedule_runtime.py`): **~4.1k LOC** (written once, shared across all slices and backends).
-- **29 feature slices** (`tilefuzz/slices/*.py`): **16,309 LOC total** (median **416 LOC**, mean **562 LOC**, range 187–1,962 LOC; 26 support TileLang, 23 Triton, 20 cuTile).
+- **Shared slice framework** (`base.py`, `chain.py`, `dtypes.py`, `runtime.py`, `optspace.py`, `emi.py`, `scheduler.py`, `bandit.py`, `minimize.py`, `twin.py`, `mechanisms.py`, `__init__.py`, `schedule_runtime.py`): **~4.7k LOC** (written once, shared across all slices and backends).
+- **32 feature slices** (`tilefuzz/slices/*.py`): **~17.5k LOC total** (including `special`, `strided`, and `pipeline`; 29 support TileLang, 26 Triton, 23 cuTile).
 
 Within each slice, defining the knob space and CPU float64 reference is compact, whereas **DSL-specific code emitters and per-DSL legalization rules** account for the bulk of the handwritten code (roughly 40–60% per slice, because TileLang, Triton, and cuTile differ sharply in tile abstractions, masking syntax, memory hierarchy annotations, and type-promotion semantics).
 
@@ -50,9 +50,9 @@ The default scheduler embeds several fixed heuristic probabilities and weights:
   - `alpha = beta = 0.25`, `epsilon = 0.15`, `mutate_prob = 0.30`, and `TARGET_PROB = 0.35` were chosen heuristically rather than derived analytically.
   - Some individual slices also contain local sampling biases in their `sample()` overrides (`schedule.py` `MUTATE_PROB`, `round.py` `0.35` float bias, `atomic.py` `0.7` tile-update bias, `mathfn.py` `0.3` rounding-mode bias, `memory.py` `0.5` cuTile bounds bias).
 
-### 2.2 Experimental Bayesian alternative (`--scheduler bayesian`)
-- `tilefuzz/slices/bandit.py` introduces a cost-aware Thompson Sampling scheduler that replaces `epsilon`, `warmup`, `alpha`, `beta`, `mutate_prob`, the `0.5/0.5` seed split, and `TARGET_PROB` with a single calibrated objective: **expected novel bug species per GPU-second** (Good-Turing unseen probability + empirical `P(novel bug | novel proxy, mode)` via the Law of Total Probability + Empirical-Bayes Beta posterior divided by moving-average test time).
-- **Current caveat**: `--scheduler bayesian` is freshly implemented and unit-tested on synthetic environments, but **has not yet undergone 24-hour multi-seed online GPU ablations** against `stads` and `uniform`. Furthermore, Thompson Sampling is itself stochastic (deliberately, for exploration), and `DEFAULT_CONFIG_PROB = 0.5` plus the 5 per-slice `sample()` biases remain.
+### 2.2 Rare-event-safe Bayesian scheduler (`--scheduler bayesian`)
+- `tilefuzz/slices/bandit.py` and `scheduler.py` implement a 5-level cost-aware Jeffreys-stabilized discounted Empirical-Bayes Thompson Sampling scheduler (slices, strategies including `crossover`, `exec`/`compile_only` mode, target arch, and EMI/option transform) with idle-age anti-starvation, inverse-frequency 2-way/3-way novelty scoring, and symmetric/cross-slice/soft-core quarantine.
+- **Current status & caveat**: Benchmarked over 6.11h on `sm_89` (`seed=2026`) against 7.24h `stads` (see [RESEARCH_OPTIMIZATION_REPORT.md](RESEARCH_OPTIMIZATION_REPORT.md): +140% buckets on cuTile, +7% on TileLang, +30% overall, 11+ new verified bugs). Remaining caveats: multi-seed 24h statistical ablations remain future work, Thompson Sampling is intentionally stochastic, and the 5 per-slice `sample()` local biases remain.
 
 ### 2.3 Non-determinism outside RNG control
 - Even with fixed `--seed` and `--input-seed`, GPU execution order (e.g., floating-point atomics or missing-barrier data races), compiler multithreading, and timeout jitter can cause non-deterministic failure reproduction across runs.
@@ -76,14 +76,13 @@ TileFuzz tracks three coverage/feedback metrics — **none of which is true comp
 
 ## 4. Oracle Boundaries & Blind Spots
 
-1. **Restricted exact-dyadic value domain**:
-   - Keeping values on exact dyadic grids eliminates false positives (`0 ULP` tolerance), but deliberately avoids subnormals, `Inf`, `-0.0`, `NaN`, and arbitrary non-dyadic rounding boundaries in most slices (only `round` and `math` exercise rounding/special domains).
-   - **Consequence**: Bugs triggered exclusively by NaN propagation, subnormal flush-to-zero mismatches, or multi-step rounding error accumulation outside `round`/`math` will be missed.
+1. **Exact-dyadic domain vs. special-value coverage**:
+   - Most slices remain on exact dyadic grids for zero false positives (`0 ULP` tolerance); the `special` slice now explicitly covers deterministic IEEE-754 `NaN`, `±0.0`, `±Inf`, `±FLT_MAX`, and `INT_MIN`/`INT_MAX`/`UINT_MAX` boundaries, and `strided` covers non-contiguous views, while `round`/`math` cover rounding boundaries. Arbitrary non-dyadic rounding error accumulation across multi-step general kernels still remains outside the exact-oracle envelope.
 2. **Exactness assumptions in complex slices**:
-   - `attention` / `attnbwd` / `linattn` rely on sparse/dyadic constructions where `exp2` stays exact; if an upstream DSL changes default fast-math or TF32/FMA contraction behavior, reference mismatches can occur (which localization flags as `FMA contraction (oracle model)`).
+   - `attention` / `attnbwd` / `linattn` / `pipeline` rely on sparse/ternary/dyadic constructions where arithmetic stays exact; if an upstream DSL changes default fast-math or TF32/FMA contraction behavior, reference mismatches can occur (which localization flags as `FMA contraction (oracle model)`).
    - `sm_89` FP8 tensor cores have 14-bit MMA accumulation quirks that constrain exact FP8 GEMM domains.
-3. **No performance / memory-safety sanitizer oracle**:
-   - Output canaries (`GUARD = 64` elements before/after output buffers) catch local out-of-bounds writes, not out-of-bounds reads, shared-memory races that happen to return the right value on both repeat runs, or subtle cross-CTA race conditions. Running `compute-sanitizer` on every test is too slow for main fuzzing, though viable during triage.
+3. **Selective hardware-sanitizer oracle (`--sanitizer-prob`)**:
+   - Output canaries (`GUARD = 64`) alone miss out-of-bounds reads and non-corrupting shared-memory races; TileFuzz now supports selective `compute-sanitizer` auditing (`memcheck`, `synccheck`, `initcheck`, `racecheck`, ~7s/audit on cached kernels, ~3.2% total overhead at `0.05` base probability with strict DSL-frame attribution). Because auditing is probabilistic rather than exhaustive on every passing kernel, very rare silent races on unaudited passing tests could still slip through.
 4. **Input-seed fixation**:
    - A campaign fixes `--input-seed` (default `0`) across tests for deterministic reproducibility; a data-dependent miscompilation that only triggers on specific bit patterns outside that seed's generated tensor values could be missed.
 

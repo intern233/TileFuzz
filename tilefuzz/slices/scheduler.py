@@ -568,7 +568,7 @@ class SliceScheduler:
         for k in sorted(keys):
             if k in ("cfg_pass", "cfg_pass2"):
                 continue
-            if cfg_only and not k.startswith("cfg_"):
+            if cfg_only and (not k.startswith("cfg_") or k == "cfg_target"):
                 continue
             vals = {s[k] for s in samples}
             if len(vals) == 1:
@@ -582,8 +582,8 @@ class SliceScheduler:
         entry = [dict(kept), bucket, root_cause]
         if state is not None and entry not in state.cores:
             state.cores.append(entry)
-        # Pure compiler-config cores generalize across slices immediately.
-        if kept and all(k.startswith("cfg_") for k in kept):
+        # Pure compiler-transformation cores (excluding coarse cfg_target alone) generalize across slices.
+        if kept and all(k.startswith("cfg_") for k in kept) and any(k != "cfg_target" for k in kept):
             gentry = [dict(kept), bucket]
             if gentry not in self.global_cores:
                 self.global_cores.append(gentry)

@@ -182,6 +182,17 @@ class TestResearchPillars(unittest.TestCase):
             sched.observe(prog, root_cause="tilelang_codegen_error", bucket="tilelang_codegen_error:f01d", seconds=1.0)
         self.assertTrue(any(k.get("cfg_pass") == "prop_cond" for k, _ in sched.global_cores))
 
+        # Coarse cfg_target alone must NEVER become a global cross-slice quarantine core
+        sched_t = SliceScheduler("triton", names=("cast", "reduce", "round"), scheduler_mode="bayesian")
+        for sl in ("cast", "reduce", "round"):
+            raw = SLICES[sl].sample(rng, "triton")
+            raw["cfg_target"] = "sm80"
+            raw["cfg_opt_extra"] = "none"
+            raw["cfg_emi"] = "none"
+            prog = make_program(sl, raw, "triton")
+            sched_t.observe(prog, root_cause="triton_pass_failure", bucket="triton_pass_failure:sm80test", seconds=1.0)
+        self.assertEqual(sched_t.global_cores, [])
+
         # Unminimized soft-core inference activates after >=4 hits in one slice
         for _ in range(4):
             raw = SLICES["cast"].sample(rng, "tilelang")
