@@ -23,9 +23,10 @@ Inputs are small integers and every partial sum is an integer the
 accumulator and the output dtype hold exactly, so the reference is exact
 and the comparison is bit for bit.
 """
-from .base import GUARD, HIP_TARGETS, IMPORTS, Slice, pair_variants
+from .base import GUARD, HIP_TARGETS, IMPORTS, Slice, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import mma_k_min, warp_partition
+from .runtime import runtime_sources
 
 KINDS = ('gemm', 'ewise', 'rowsum')
 DTS = ('f16', 'bf16', 'i8', 'f32')
@@ -72,13 +73,7 @@ class DynShapeSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         kind, target = params['kind'], params['cfg_target']
         hip = target in HIP_TARGETS
         if params['dyn'] not in DYNAMIC[kind]:
@@ -157,31 +152,19 @@ class DynShapeSlice(Slice):
                 'in_dt': params['dt'], 'out_dt': params['out_dt'], 'pre': [], 'post': [],
                 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        from .base import launch_options
-        config = launch_options(params, backend)
-        first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-        second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {'kind': plan['kind'], 'alpha': params['alpha'], 'trans_b': params['trans_b'],
                 'out_dt': plan['out_dt'], 'shapes': plan['shapes']}
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
+        params, plan = self.validated_plan(program)
         seed = config.input_seed if config is not None else 0
         lo, hi = VALUES[params['values']]
         in_torch, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
-        kind = plan['kind']
         b_shape = '(n, k)' if params['trans_b'] else '(k, n)'
         lines = [
-            'import sys', 'import torch', IMPORTS['tilelang'], '', SOURCES, '',
+            'import sys', 'import torch', IMPORTS['tilelang'], '', runtime_sources('tilelang'), '',
             f'PLAN = {self.plan_data(params, plan)!r}', '', self.tilelang_kernel(params, plan), '',
             REFERENCE, '',
             'def main():',
@@ -219,9 +202,6 @@ class DynShapeSlice(Slice):
             '        _slice_lowering(globals())',
         ]
         return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        return self.tilelang_kernel(params, plan)
 
     def tilelang_kernel(self, params, plan):
         kind, dyn = plan['kind'], params['dyn']
@@ -324,30 +304,9 @@ def launch(A, B, out, options):
     if key not in _KERNELS:
         _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
     return _KERNELS[key](A, B)'''
-        inner = '\n'.join('                ' + line for line in '\n'.join(body).split('\n'))
-        head = '\n'.join('        ' + d for d in dims)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-{head}
-
-        @T.prim_func
-        def main(A: T.Tensor({a_shape}, "{dt}"), B: T.Tensor({b_shape}, "{dt}"), O: T.Tensor({o_shape}, "{out_t}")):
-            with T.Kernel({grid}, threads=threads) as (bx, by):
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(A, B, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](A, B, out)
-    return None'''
+        sig = f'A: T.Tensor({a_shape}, "{dt}"), B: T.Tensor({b_shape}, "{dt}"), O: T.Tensor({o_shape}, "{out_t}")'
+        return tilelang_launch(sig, '\n'.join(body).split('\n'), grid,
+                               params='A, B, out', kernel_var='(bx, by)', prelude=dims)
 
 
 REFERENCE = '''def reference(a, b):

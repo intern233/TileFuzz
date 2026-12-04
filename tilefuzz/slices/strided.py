@@ -8,17 +8,14 @@ offsets, and degenerate unit axes under an exact dyadic reference oracle.
 """
 from .base import (
     CUTILE_OPT_LEVELS,
-    GUARD,
-    IMPORTS,
     Slice,
     cutile_dtype_knobs,
     legalize_cutile_configs,
     pair_variants,
 )
-from .cast import cutile_launch, tilelang_launch
+from .cast import cutile_launch
 from .chain import cast_allowed
 from .dtypes import DTYPES
-from .runtime import SOURCES
 
 STRIDED_DTS = ("f16", "bf16", "f32", "i16", "i32", "i64")
 LAYOUTS = (
@@ -84,13 +81,7 @@ class StridedSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend == "cutile":
             cutile_dtype_knobs(params, ["dt", "out_dt"])
             legalize_cutile_configs(params)
@@ -321,127 +312,62 @@ def launch(X, Y, out, options):
         ])
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError("slice program parameters are not legalized")
-        seed = config.input_seed if config is not None else 0
-        backend = program.backend
-        rows, cols, layout = plan["rows"], plan["cols"], plan["layout"]
-        pad, step = plan["pad"], plan["step"]
+        params, plan = self.validated_plan(program)
         plan_data = {
             "op": plan["op"],
             "dt": plan["dt"],
             "out_dt": plan["out_dt"],
             "in_torch": DTYPES[plan["dt"]].torch,
             "out_torch": DTYPES[plan["out_dt"]].torch,
-            "rows": rows,
-            "cols": cols,
+            "rows": plan["rows"],
+            "cols": plan["cols"],
             "out_shape": list(plan["out_shape"]),
-            "layout": layout,
-            "pad": pad,
-            "step": step,
+            "layout": plan["layout"],
+            "pad": plan["pad"],
+            "step": plan["step"],
         }
-        view_helper = """def _make_strided(salt, seed):
-    rows, cols, layout, pad, step = PLAN['rows'], PLAN['cols'], PLAN['layout'], PLAN['pad'], PLAN['step']
-    dt = PLAN['in_torch']
-    if layout == 'row_pad':
-        base = _slice_values((rows, cols + pad), -4, 4, 0, seed, salt)
-        v = base[:, :cols]
-    elif layout == 'col_major':
-        base = _slice_values((cols, rows + pad), -4, 4, 0, seed, salt)
-        v = base[:, :rows].transpose(0, 1)
-    elif layout == 'step_col':
-        base = _slice_values((rows, cols * step), -4, 4, 0, seed, salt)
-        v = base[:, ::step]
-    elif layout == 'step_row':
-        base = _slice_values((rows * step, cols), -4, 4, 0, seed, salt)
-        v = base[::step, :]
-    elif layout == 'bcast_row':
-        base = _slice_values((1, cols), -4, 4, 0, seed, salt)
-        v = base.expand(rows, cols)
-    elif layout == 'bcast_col':
-        base = _slice_values((rows, 1), -4, 4, 0, seed, salt)
-        v = base.expand(rows, cols)
-    elif layout == 'offset':
-        base = _slice_values((rows * cols + pad,), -4, 4, 0, seed, salt)
-        v = base[pad:pad + rows * cols].view(rows, cols)
-    else:
-        v = _slice_values((rows, cols), -4, 4, 0, seed, salt)
-    # Build matching strided GPU view preserving exact stride & storage offset
-    tdt = getattr(torch, dt)
-    if layout == 'row_pad':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase[:, :cols]
-    elif layout == 'col_major':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase[:, :rows].transpose(0, 1)
-    elif layout == 'step_col':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase[:, ::step]
-    elif layout == 'step_row':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase[::step, :]
-    elif layout == 'bcast_row':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase.expand(rows, cols)
-    elif layout == 'bcast_col':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase.expand(rows, cols)
-    elif layout == 'offset':
-        gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-        g = gbase[pad:pad + rows * cols].view(rows, cols)
-    else:
-        g = v.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
-    return v, g"""
-        lines = [
-            "import sys",
-            "import torch",
-            IMPORTS[backend],
-            "",
-            SOURCES,
-            "",
-            f"PLAN = {plan_data!r}",
-            "",
-            view_helper,
-            "",
-            self.kernel_source(params, plan, backend),
-            "",
-            self.reference(params, plan),
-            "",
-            "def main():",
-            f"    seed = {seed!r}",
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, {params.get('cfg_amd', 'none')!r})",
-            "    x, X = _make_strided(1, seed)",
-            "    y, Y = _make_strided(2, seed)",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            "    expected = reference(x, y)",
-            f"    for label, options in {self.variants(params, backend)!r}:",
-            "        previous = None",
-            "        for run in range(2):",
-            f"            storage, out = _slice_output(tuple(PLAN['out_shape']), PLAN['out_torch'], {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            "            try:",
-            "                launch(X, Y, out, options)",
-            "                torch.cuda.synchronize()",
-            "            except Exception as exc:",
-            "                _slice_reject(exc)",
-            "                raise",
-            "            if compile_only:",
-            "                break",
-            f"            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])",
-            "            if not bool((guard == 7).all()):",
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=strided variant={label}')",
-            "            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):",
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=strided variant={label}')",
-            "            _slice_compare(out, expected, f'slice=strided variant={label}')",
-            "            previous = out.clone()",
-            "    print('ALL PASSED')",
-            "",
-            "if __name__ == '__main__':",
-            "    try:",
-            "        main()",
-            "    finally:",
-            "        _slice_lowering(globals())",
+        setup = [
+            "x, X = _make_strided(1, seed)",
+            "y, Y = _make_strided(2, seed)",
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            "expected = reference(x, y)",
         ]
-        return "\n".join(lines) + "\n"
+        return self.render_harness(
+            program, config, plan=plan, plan_data=plan_data,
+            extra_defs=(VIEW_HELPER,), setup=setup,
+            out_shape="tuple(PLAN['out_shape'])", out_dtype="PLAN['out_torch']",
+        )
+
+
+VIEW_HELPER = """def _apply_strided_view(t):
+    rows, cols, layout, pad, step = PLAN['rows'], PLAN['cols'], PLAN['layout'], PLAN['pad'], PLAN['step']
+    if layout == 'row_pad':
+        return t[:, :cols]
+    if layout == 'col_major':
+        return t[:, :rows].transpose(0, 1)
+    if layout == 'step_col':
+        return t[:, ::step]
+    if layout == 'step_row':
+        return t[::step, :]
+    if layout in ('bcast_row', 'bcast_col'):
+        return t.expand(rows, cols)
+    if layout == 'offset':
+        return t[pad:pad + rows * cols].view(rows, cols)
+    return t
+
+
+def _make_strided(salt, seed):
+    rows, cols, layout, pad, step = PLAN['rows'], PLAN['cols'], PLAN['layout'], PLAN['pad'], PLAN['step']
+    shapes = {
+        'row_pad': (rows, cols + pad),
+        'col_major': (cols, rows + pad),
+        'step_col': (rows, cols * step),
+        'step_row': (rows * step, cols),
+        'bcast_row': (1, cols),
+        'bcast_col': (rows, 1),
+        'offset': (rows * cols + pad,),
+    }
+    base = _slice_values(shapes.get(layout, (rows, cols)), -4, 4, 0, seed, salt)
+    tdt = getattr(torch, PLAN['in_torch'])
+    gbase = base.to(tdt if tdt.is_floating_point else torch.int64).to(tdt).cuda()
+    return _apply_strided_view(base), _apply_strided_view(gbase)"""

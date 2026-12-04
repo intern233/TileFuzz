@@ -56,12 +56,11 @@ so a failure of one and not the other names the decision.
 """
 from contextlib import contextmanager
 
-from .base import (CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, cutile_dtype_knobs, launch_options,
+from .base import (CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, cutile_dtype_knobs, launch_options,
                    legalize_cutile_configs, zero)
 from .chain import backend_ops, cast_allowed, cast_domain, legalize_steps
 from .dtypes import DTYPES, STORAGE, Domain, value_regimes
 from .gemm import ACCUMULATORS, MMA, accumulation_exact, mma_k_min, warp_partition
-from .runtime import SOURCES
 from .schedule_runtime import SCHED_SOURCES
 
 
@@ -323,13 +322,7 @@ class ScheduleSlice(Slice):
 
     # ---- legalization ---------------------------------------------------------
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         comp = self.computation(params, backend)
         base = self.schedule(params, comp, backend)
         variant, mutation = self.mutation(params, comp, base, backend)
@@ -803,68 +796,26 @@ class ScheduleSlice(Slice):
         return '\n\n\n'.join(parts)
 
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         comp = plan['comp']
         M, N, K = comp['m'], comp['n'], comp['k']
         d = comp['dom']
-        out_torch = DTYPES[comp['out_dt']].torch
-        kernel = self.kernel_source(params, plan, backend)
-        x_line = f'    x = _slice_values(({M}, {K}), {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 1)'
-        if comp['kind'] == 'dequant':
-            y_line = f'    y = _slice_values(({K}, {N}), -8, 7, 0, seed, 2)'
-        else:
-            y_line = f'    y = _slice_values(({K}, {N}), {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 2)'
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '', SCHED_SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', kernel, '', self.reference(params, plan), '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            x_line,
-        ]
+        setup = [f'x = _slice_values(({M}, {K}), {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 1)']
         if comp['kind'] == 'bsparse':
-            lines.append('    x = _sched_sparsify(x, seed)')
-        lines += [
-            y_line,
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x, y)',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(({M}, {N}), {out_torch!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(x, y, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            f"                raise RuntimeError(f'WRONG RESULT: output canary modified by slice={self.name} "
-            "variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice={self.name} "
-            "variant={label}')",
-            f"            _slice_compare(out, expected, f'slice={self.name} variant={{label}}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+            setup.append('x = _sched_sparsify(x, seed)')
+        if comp['kind'] == 'dequant':
+            setup.append(f'y = _slice_values(({K}, {N}), -8, 7, 0, seed, 2)')
+        else:
+            setup.append(f'y = _slice_values(({K}, {N}), {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 2)')
+        setup += [
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, y)',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, plan_prelude=(SCHED_SOURCES, ''),
+            setup=setup, out_shape=f'({M}, {N})', out_dtype=repr(DTYPES[comp['out_dt']].torch),
+            launch_call='launch(x, y, out, options)',
+        )
 
 
 def schedule_key(s):

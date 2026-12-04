@@ -30,7 +30,8 @@ TileLang (2026-11-28): every read-modify-write takes a memory order or none
 T.atomic_load at a load order (`src`), and op 'store' writes each element
 with T.atomic_store (relaxed / release / seq_cst) to a slot of its own.
 """
-from .base import CUTILE_FP8_TARGETS, CUTILE_OPT_LEVELS, Slice, legalize_cutile_configs, neutral, pair_variants
+from .base import (CUTILE_FP8_TARGETS, CUTILE_OPT_LEVELS, Slice, legalize_cutile_configs, neutral, pair_variants,
+                   tilelang_launch)
 from .chain import OPS, WRAPPING, backend_ops, legalize_steps
 from .dtypes import DTYPES, Domain, bit_bound, value_regimes
 
@@ -119,13 +120,7 @@ class AtomicSlice(Slice):
     def legalize(self, params, backend):
         if backend == 'cutile':
             return self.legalize_cutile(params)
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         dt, op = params['in_dt'], params['op']
         d = DTYPES[dt]
         if op in ('and', 'or', 'xor') and d.is_float:
@@ -192,8 +187,7 @@ class AtomicSlice(Slice):
             result = bit_bound(value.join(init))
         else:
             result = value.join(init)
-        if not params['pair']:
-            params['warps2' if backend == 'triton' else 'threads2'] = params['warps' if backend == 'triton' else 'threads']
+        pair_variants(params, backend)
         return {'backend': backend, 'semantics': semantics, 'input_domain': domain, 'in_dt': dt, 'out_dt': dt,
                 'pre': pre, 'post': [], 'operand': params['operand'], 'valid': (params['n'] * params['blocks'],),
                 'lanes': lanes, 'result': result}
@@ -255,27 +249,8 @@ class AtomicSlice(Slice):
                 loop += [f'    if (bx * {n} + i) % 3 != 1:', f'        {call}']
             else:
                 loop.append(f'    {call}')
-        body = '\n'.join('                ' + line for line in loop)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(X: T.Tensor(({total},), "{t}"), Y: T.Tensor(({total},), "{t}"), O: T.Tensor(({slots},), "{t}")):
-            with T.Kernel({blocks}, threads=threads) as bx:
-{body}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, Y, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    out.fill_({INIT})
-    _KERNELS[key](X, Y, out)'''
+        sig = f'X: T.Tensor(({total},), "{t}"), Y: T.Tensor(({total},), "{t}"), O: T.Tensor(({slots},), "{t}")'
+        return tilelang_launch(sig, loop, str(blocks), pre_call=(f'out.fill_({INIT})',))
 
     def reference(self, params, plan):
         if plan['backend'] == 'cutile':

@@ -67,8 +67,7 @@ early returns become macros returning an alloc_var set on every path
 (earlyret, loopret, retloop), condvar assigns an alloc_var, and loop
 counters and flags are alloc_vars.
 """
-from .base import (CUTILE_OPT_LEVELS, GUARD, IMPORTS, Slice, legalize_cutile_configs, pair_variants,
-                   triton_offsets)
+from .base import CUTILE_OPT_LEVELS, Slice, legalize_cutile_configs, pair_variants, triton_offsets
 from .dtypes import DTYPES
 
 OPS = ('add', 'sub', 'mul', 'max', 'min')
@@ -175,13 +174,7 @@ class PyfrontSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        space = self.normalize_space(params, backend)
         p = params
         for i in range(1, 5):
             if i > p['steps']:
@@ -247,59 +240,24 @@ class PyfrontSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         p = params
         shape = SHAPES[p['shape']]
         full = (shape[0] * p['blocks'],) + shape[1:]
         torch_dt = DTYPES[p['dt']].torch
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], 'from dataclasses import dataclass',
-            'from enum import Enum', '', SOURCES, '', self.kernel_source(p, plan, backend), '',
-            self.reference(p, plan['steps'], shape), '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({p.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{p.get('cfg_amd', 'none')!r})",
-            f'    x = _slice_values({full!r}, -2, 2, 0, seed, 1)',
-            f'    y = _slice_values({full!r}, -2, 2, 0, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x, y)',
-            f'    X, Y = _slice_storage(x, {torch_dt!r}), _slice_storage(y, {torch_dt!r})',
-            f'    for label, options in {self.variants(p, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output({full!r}, {torch_dt!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, Y, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=pyfront variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=pyfront variant={label}')",
-            "            _slice_compare(out, expected, f'slice=pyfront variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'x = _slice_values({full!r}, -2, 2, 0, seed, 1)',
+            f'y = _slice_values({full!r}, -2, 2, 0, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, y)',
+            f'X, Y = _slice_storage(x, {torch_dt!r}), _slice_storage(y, {torch_dt!r})',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, plan_data=False,
+            extra_imports=('from dataclasses import dataclass', 'from enum import Enum'),
+            reference=self.reference(p, plan['steps'], shape),
+            setup=setup, out_shape=repr(full), out_dtype=repr(torch_dt),
+        )
 
     def kernel_source(self, params, plan, backend):
         """The module-level helpers, the kernel and launch(): the harness

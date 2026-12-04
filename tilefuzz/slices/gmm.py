@@ -24,8 +24,7 @@ exact and the comparison is bit for bit; rows of A outside every group do
 not exist, so a store outside its group overwrites another group's rows
 and is caught.
 """
-from .base import (CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, legalize_cutile_configs,
-                   pair_variants)
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import mma_k_min, warp_partition
 
@@ -85,13 +84,7 @@ class GmmSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         target = params['cfg_target']
         hip = target in HIP_TARGETS
         dt = params['dt']
@@ -145,19 +138,6 @@ class GmmSlice(Slice):
                 'offsets': offsets, 'padded': padded, 'table': table, 'blocks': blocks, 'rows': sum(sizes),
                 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        elif backend == 'cutile':
-            first = (f"o{params['opt']}", {'opt_level': params['opt'], **config})
-            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {'k': params['k'], 'n': params['n'], 'trans_b': params['trans_b'], 'out_dt': plan['out_dt'],
                 **{key: plan[key] for key in ('sizes', 'offsets', 'padded', 'table', 'blocks', 'rows')}}
@@ -167,68 +147,24 @@ class GmmSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         lo, hi = VALUES[params['values']]
-        in_torch, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
+        in_torch = DTYPES[params['dt']].torch
         b_shape = "(len(P['sizes']), P['n'], P['k'])" if params['trans_b'] else "(len(P['sizes']), P['k'], P['n'])"
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            '    P = PLAN',
-            f"    a = _slice_values((P['rows'], P['k']), {lo}, {hi}, 0, seed, 1)",
-            f'    b = _slice_values({b_shape}, {lo}, {hi}, 0, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(a, b)',
-            f'    A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
-            "    index = [torch.tensor(P[key] or [0], dtype=torch.int32, device='cuda')"
+        setup = [
+            'P = PLAN',
+            f"a = _slice_values((P['rows'], P['k']), {lo}, {hi}, 0, seed, 1)",
+            f'b = _slice_values({b_shape}, {lo}, {hi}, 0, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(a, b)',
+            f'A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
+            "index = [torch.tensor(P[key] or [0], dtype=torch.int32, device='cuda')"
             " for key in ('sizes', 'offsets', 'padded', 'table')]",
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f"            storage, out = _slice_output((P['rows'], P['n']), {out_torch!r}, {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(A, B, out, *index, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=gmm variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=gmm variant={label}')",
-            "            _slice_compare(out, expected, f'slice=gmm variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        if backend == 'cutile':
-            return self.cutile_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            out_shape="(P['rows'], P['n'])", launch_call='launch(A, B, out, *index, options)',
+        )
 
     # ---- cuTile ---------------------------------------------------------------
     def cutile_kernel(self, params, plan):
@@ -309,29 +245,12 @@ class GmmSlice(Slice):
             body += [f'for i, j in T.Parallel({bm}, {bn}):',
                      f'    if i < live and by * {bn} + j < {n}:',
                      f'        O[start + i, by * {bn} + j] = T.cast(Cl[i, j], "{out_t}")']
-        inner = '\n'.join('                ' + line for line in '\n'.join(body).split('\n'))
         nt = max(1, len(plan['table']))
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(A: T.Tensor(({rows}, {k}), "{dt}"), B: T.Tensor({b_shape}, "{dt}"),
-                 O: T.Tensor(({rows}, {n}), "{out_t}"), Sz: T.Tensor(({g},), "int32"),
-                 Off: T.Tensor(({g},), "int32"), Pad: T.Tensor(({g},), "int32"), Tg: T.Tensor(({nt},), "int32")):
-            with T.Kernel({blocks}, T.ceildiv({n}, {bn}), threads=threads) as (bx, by):
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(A, B, out, sizes, offsets, padded, table, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](A, B, out, sizes, offsets, padded, table)'''
+        sig = (f'A: T.Tensor(({rows}, {k}), "{dt}"), B: T.Tensor({b_shape}, "{dt}"), '
+               f'O: T.Tensor(({rows}, {n}), "{out_t}"), Sz: T.Tensor(({g},), "int32"), '
+               f'Off: T.Tensor(({g},), "int32"), Pad: T.Tensor(({g},), "int32"), Tg: T.Tensor(({nt},), "int32")')
+        return tilelang_launch(sig, '\n'.join(body).split('\n'), f'{blocks}, T.ceildiv({n}, {bn})',
+                               params='A, B, out, sizes, offsets, padded, table', kernel_var='(bx, by)')
 
     # ---- Triton ---------------------------------------------------------------
     def triton_kernel(self, params, plan):

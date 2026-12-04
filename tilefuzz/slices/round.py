@@ -19,8 +19,8 @@ has an exact reference: a value rounds once, in its mode, per conversion.
 import inspect
 import zlib
 
-from .base import CUTILE_OPT_LEVELS, GUARD, Slice, legalize_cutile_configs
-from .runtime import CUTILE_IMPORT, SOURCES, _SLICE_FORMATS
+from .base import CUTILE_OPT_LEVELS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
+from .runtime import _SLICE_FORMATS
 from .dtypes import DTYPES
 
 FLOATS = ('f64', 'f32', 'f16', 'bf16', 'f8e4', 'f8e5')
@@ -278,6 +278,7 @@ CUTILE_ROUND_SOURCES = '\n\n'.join(
 class RoundSlice(Slice):
     name = 'round'
     backends = ('triton', 'tilelang', 'cutile')
+    math_runtime = True
     # cuTile's simplest conversion rounds to nearest without naming a mode, in one step, one block per tile.
     SIMPLEST = {'mode': {'cutile': 'default'}, 'vmode': 'default', 'mode2': 'default', 'then': 'none',
                 'sched': 'direct', 'pad': 'zero', 'bounds': 1, 'lat': 0, 'tma': 'auto'}
@@ -311,13 +312,7 @@ class RoundSlice(Slice):
     def legalize(self, params, backend):
         if backend == 'cutile':
             return self.legalize_cutile(params)
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         src, dst = params['src'], params['dst']
         if src == dst or (src in INTEGERS and dst in INTEGERS):
             params['dst'] = dst = 'f16' if src != 'f16' else 'bf16'
@@ -337,8 +332,7 @@ class RoundSlice(Slice):
         if backend == 'tilelang':
             for knob in ('threads', 'threads2'):
                 params[knob] = min(params[knob], params['block'])
-        if not params['pair']:
-            params['warps2' if backend == 'triton' else 'threads2'] = params['warps' if backend == 'triton' else 'threads']
+        pair_variants(params, backend)
         rows = params['rows']
         n = rows * params['block'] - (params['block'] // 4 + 1 if params['tail'] == 'last' else 0)
         return {'backend': backend, 'n': n, 'mode': params.get('mode', 'rtne')}
@@ -347,13 +341,7 @@ class RoundSlice(Slice):
         """Repair a cuTile program: the formats its target has, a conversion that exists, a rounding
         mode ct.astype accepts for each float conversion, a second format whose range keeps the
         values finite, and the knobs that need a ragged tail or a plain load."""
-        space = self.space('cutile')
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, 'cutile')
         arch = CUTILE_ARCH[params['cfg_target']]
 
         def usable(fmt):
@@ -427,20 +415,10 @@ class RoundSlice(Slice):
                 and not (params['dst'] in INTEGERS and DTYPES[params['src']].is_fp8))
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
+        params, plan = self.validated_plan(program)
         seed = config.input_seed if config is not None else 0
         backend = program.backend
         src, dst, n = params['src'], params['dst'], plan['n']
-        if backend == 'cutile':
-            kernel = self.cutile_kernel(params, plan)
-        else:
-            kernel = self.triton_kernel(params, plan) if backend == 'triton' else self.tilelang_kernel(params, plan)
-        imports = ('import triton\nimport triton.language as tl' if backend == 'triton'
-                   else CUTILE_IMPORT if backend == 'cutile'
-                   else 'import tilelang\nimport tilelang.language as T')
         extended = backend == 'cutile' and not self.is_plain(params, plan)
         seed_text = f'{seed!r} * 7919 + {zlib.crc32((src + dst).encode()) % 7919}'
         if extended:
@@ -456,45 +434,18 @@ class RoundSlice(Slice):
                 expected = f"_slice_round(x, {dst!r}, {mode!r})"
         in_torch = CUTILE_TORCH[src] if backend == 'cutile' else DTYPES[src].torch
         out_torch = CUTILE_TORCH[plan['store']] if backend == 'cutile' else DTYPES[dst].torch
-        lines = [
-            'import sys', 'import torch', imports, '', SOURCES, '',
-        ] + ([CUTILE_ROUND_SOURCES, ''] if extended else []) + [
-            kernel, '',
-            'def main():',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, {params.get('cfg_amd', 'none')!r})",
-            f'    x = {generate}',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            f'    expected = {expected}',
-            f'    X = _slice_storage(x, {in_torch!r})',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(({n},), {out_torch!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=round variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=round variant={label}')",
-            "            _slice_compare(out, expected, f'slice=round variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'x = {generate}',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            f'expected = {expected}',
+            f'X = _slice_storage(x, {in_torch!r})',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, plan_data=False,
+            extra_defs=(CUTILE_ROUND_SOURCES,) if extended else (),
+            reference='', setup=setup, out_shape=f'({n},)', out_dtype=repr(out_torch),
+            launch_call='launch(X, out, options)',
+        )
 
     def triton_kernel(self, params, plan):
         block, src, dst, via = params['block'], params['src'], params['dst'], params['via']
@@ -532,26 +483,8 @@ def launch(X, out, options):
                     f'    xs[i] = T.if_then_else({guard}, X[T.min(bx * {block} + i, {n - 1})], T.cast(0, "{s_t}"))',
                     f'for i in T.Parallel({block}):', f'    of[i] = {value}',
                     f'for i in T.Parallel({block}):', f'    if {guard}:', f'        O[bx * {block} + i] = of[i]']
-        text = '\n'.join('                ' + line for line in body)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(X: T.Tensor(({n},), "{s_t}"), O: T.Tensor(({n},), "{d_t}")):
-            with T.Kernel({params['rows']}, threads=threads) as bx:
-{text}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, out)'''
+        sig = f'X: T.Tensor(({n},), "{s_t}"), O: T.Tensor(({n},), "{d_t}")'
+        return tilelang_launch(sig, body, str(params['rows']), params='X, out')
 
     def cutile_kernel(self, params, plan):
         """One tile per block (`ct.bid`), or a grid-stride loop over the tile space (`ct.num_tiles`,

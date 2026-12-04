@@ -18,8 +18,9 @@ robustness oracles of Csmith-style compiler fuzzing). The outcome of every
 case (compiled, or the rejecting exception's class) is a lowering feature,
 so the scheduler sees which rules a target enforces.
 """
-from .base import CUTILE_OPT_LEVELS, Slice, legalize_cutile_configs, pair_variants
+from .base import CUTILE_OPT_LEVELS, IMPORTS, Slice, legalize_cutile_configs, pair_variants
 from .dtypes import DTYPES
+from .runtime import runtime_sources
 
 # dtypes of the arrays a case loads (when the case uses the dt knob)
 EDGE_DTYPES = ('f32', 'f16', 'bf16', 'f64', 'i32', 'i16', 'i8', 'i64', 'u8')
@@ -146,13 +147,7 @@ class EdgeSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if params['case'] not in USES_DT:
             params['dt'] = EDGE_DTYPES[0]
         legalize_cutile_configs(params)
@@ -177,16 +172,11 @@ class EdgeSlice(Slice):
                          + ['    ' + line.format(n=n, h=n // 2, t=t) for line in body])
 
     def emit(self, program, config):
-        params = dict(program.params)
-        self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .base import IMPORTS
-        from .runtime import SOURCES
+        params, _ = self.validated_plan(program)
         arrays = ', '.join(f'torch.zeros({shape!r}, dtype=torch.{DTYPES[dt].torch}, device="cuda")'
                            for _, shape, dt in self.arrays(params))
         lines = [
-            'import sys', 'import torch', IMPORTS['cutile'], '', SOURCES, '',
+            'import sys', 'import torch', IMPORTS['cutile'], '', runtime_sources('cutile'), '',
             f'CASE = {params["case"]!r}', '', self.kernel_text(params), '',
             'def main():',
             f"    _slice_target({params.get('cfg_target', 'native')!r}, 'cutile', 'none')",

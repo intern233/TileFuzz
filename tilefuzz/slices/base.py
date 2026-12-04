@@ -16,7 +16,7 @@ from .optspace import (
     tilelang_passes_conflict,
     triton_extra_catalog,
 )
-from .runtime import CUTILE_IMPORT, SOURCES, _SLICE_AMD, _SLICE_TARGETS
+from .runtime import CUTILE_IMPORT, SOURCES, _SLICE_AMD, _SLICE_TARGETS, runtime_sources
 
 GUARD = 64  # guard elements on each side of every output allocation
 
@@ -209,6 +209,8 @@ class Slice:
     # that matter to this slice (pipelining depth for loops, flush-to-zero
     # for libdevice math).
     CONFIGS = ()
+    # Slices whose harness/reference uses runtime_math.py helpers (_slice_fround, _slice_mcheck, etc.).
+    math_runtime = False
 
     def config_space(self, backend):
         emi = EMI_MODES if self.name not in ('gluon', 'edge') else ('none',)
@@ -286,8 +288,8 @@ class Slice:
         return params
 
     # ---- legalization -------------------------------------------------------
-    def legalize(self, params, backend):
-        """Repair params in place into an executable program; returns its plan."""
+    def normalize_space(self, params, backend):
+        """Clamp missing/out-of-domain knobs to defaults and prune unknown knobs; returns space."""
         space = self.space(backend)
         for knob, values in space.items():
             if params.get(knob) not in values:
@@ -295,6 +297,19 @@ class Slice:
         for knob in list(params):
             if knob not in space:
                 del params[knob]
+        return space
+
+    def validated_plan(self, program):
+        """Legalize a copy of program.params and assert it is already at its fixed point."""
+        params = dict(program.params)
+        plan = self.legalize(params, program.backend)
+        if params != program.params:
+            raise ValueError('slice program parameters are not legalized')
+        return params, plan
+
+    def legalize(self, params, backend):
+        """Repair params in place into an executable program; returns its plan."""
+        self.normalize_space(params, backend)
         if backend == 'cutile':
             cutile_dtype_knobs(params, [k for k in params if k.endswith('_dt')])
         regimes = value_regimes()
@@ -351,48 +366,89 @@ class Slice:
         # The configuration stays out of the label, which failure keys keep:
         # one mechanism under several configurations is one bucket.
         config = launch_options(params, backend)
+        paired = bool(params.get('pair'))
         if backend == 'triton':
             first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
+            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config}) if paired else first
         elif backend == 'cutile':
             first = (f"o{params['opt']}", {'opt_level': params['opt'], **config})
-            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config})
+            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config}) if paired else first
         else:
             first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
+            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config}) if paired else first
+        return [first] if first[0] == second[0] else [first, second]
 
-    def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        seed = config.input_seed if config is not None else 0
+    def render_harness(
+        self,
+        program,
+        config,
+        *,
+        plan=None,
+        extra_defs=(),
+        reference=None,
+        setup=(),
+        out_shape='tuple(expected.shape)',
+        out_dtype=None,
+        launch_call='launch(X, Y, out, options)',
+        pre_run=(),
+        post_alloc=(),
+        check_lines=None,
+        compare_label=None,
+        repeat_check=True,
+        extra_imports=(),
+        math_runtime=None,
+        kernel=None,
+        variants=None,
+        plan_data=None,
+        plan_prelude=(),
+    ):
+        """Assemble a standalone single-output verification harness with canary & repeat-determinism checks."""
+        if plan is None:
+            params, plan = self.validated_plan(program)
+        else:
+            params = dict(program.params)
         backend = program.backend
-        kernel = self.kernel_source(params, plan, backend)
-        reference = self.reference(params, plan)
-        imports = IMPORTS[backend]
-        d = plan['input_domain']
-        x_shape, y_shape = self.input_shapes(plan)
+        seed = config.input_seed if config is not None else 0
+        use_math = self.math_runtime if math_runtime is None else math_runtime
+        kernel_src = self.kernel_source(params, plan, backend) if kernel is None else kernel
+        ref_src = self.reference(params, plan) if reference is None else reference
+        out_dt_expr = repr(DTYPES[plan['out_dt']].torch) if out_dtype is None else out_dtype
+        cmp_label = f"f'slice={self.name} variant={{label}}'" if compare_label is None else compare_label
+        var_list = self.variants(params, backend) if variants is None else variants
+        pdata = self.plan_data(params, plan) if plan_data is None else plan_data
         lines = [
-            'import sys', 'import torch', imports, '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', kernel, '', reference, '',
+            'import sys', *extra_imports, 'import torch', IMPORTS[backend], '',
+            runtime_sources(backend, math=use_math), '',
+            *plan_prelude,
+        ]
+        if pdata is not False:
+            lines += [f'PLAN = {pdata!r}', '']
+        lines.append(kernel_src)
+        for block in extra_defs:
+            if block:
+                lines += ['', block]
+        if ref_src:
+            lines += ['', ref_src]
+        lines += [
+            '',
             'def main():',
             f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, {params.get('cfg_amd', 'none')!r})",
-            f'    x = _slice_values({x_shape!r}, {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 1)',
-            f'    y = _slice_values({y_shape!r}, {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x, y)',
-            f'    X = _slice_storage(x, {DTYPES[plan["in_dt"]].torch!r})',
-            f'    Y = _slice_storage(y, {DTYPES[plan["in_dt"]].torch!r})',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(tuple(expected.shape), {DTYPES[plan["out_dt"]].torch!r}, {GUARD})',
+            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
+            f"{params.get('cfg_amd', 'none')!r})",
+            *('    ' + line for line in setup),
+            f'    for label, options in {var_list!r}:',
+        ]
+        if repeat_check:
+            lines += ['        previous = None', '        for run in range(2):']
+        else:
+            lines.append('        for run in range(1):')
+        lines += [
+            *('            ' + line for line in pre_run),
+            f'            storage, out = _slice_output({out_shape}, {out_dt_expr}, {GUARD})',
+            *('            ' + line for line in post_alloc),
             "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
             '            try:',
-            '                launch(X, Y, out, options)',
+            f'                {launch_call}',
             '                torch.cuda.synchronize()',
             '            except Exception as exc:',
             '                _slice_reject(exc)',
@@ -402,10 +458,19 @@ class Slice:
             f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
             '            if not bool((guard == 7).all()):',
             f"                raise RuntimeError(f'WRONG RESULT: output canary modified by slice={self.name} variant={{label}}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice={self.name} variant={{label}}')",
-            f"            _slice_compare(out, expected, f'slice={self.name} variant={{label}}')",
-            '            previous = out.clone()',
+        ]
+        if repeat_check:
+            lines += [
+                '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
+                f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice={self.name} variant={{label}}')",
+            ]
+        if check_lines is None:
+            lines.append(f'            _slice_compare(out, expected, {cmp_label})')
+        else:
+            lines += ['            ' + line for line in check_lines]
+        if repeat_check:
+            lines.append('            previous = out.clone()')
+        lines += [
             "    print('ALL PASSED')",
             '',
             "if __name__ == '__main__':",
@@ -415,6 +480,20 @@ class Slice:
             '        _slice_lowering(globals())',
         ]
         return '\n'.join(lines) + '\n'
+
+    def emit(self, program, config):
+        params, plan = self.validated_plan(program)
+        d = plan['input_domain']
+        x_shape, y_shape = self.input_shapes(plan)
+        setup = [
+            f'x = _slice_values({x_shape!r}, {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 1)',
+            f'y = _slice_values({y_shape!r}, {d.lo!r}, {d.hi!r}, {d.frac!r}, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, y)',
+            f'X = _slice_storage(x, {DTYPES[plan["in_dt"]].torch!r})',
+            f'Y = _slice_storage(y, {DTYPES[plan["in_dt"]].torch!r})',
+        ]
+        return self.render_harness(program, config, plan=plan, setup=setup)
 
     def kernel_source(self, params, plan, backend):
         """The kernel and its launch() in the program's DSL."""
@@ -464,6 +543,57 @@ class Slice:
 IMPORTS = {'triton': 'import triton\nimport triton.language as tl',
            'tilelang': 'import tilelang\nimport tilelang.language as T',
            'cutile': CUTILE_IMPORT}
+
+
+def tilelang_launch(signature, lines, grid='1', *, params='X, Y, out', call=None,
+                    kernel_var='bx', threads='threads', prelude=(), pre_call=(),
+                    dynamic_threads=True):
+    """Assemble a TileLang @tilelang.jit build/cache/launch wrapper."""
+    body = '\n'.join('                ' + line for line in lines)
+    pre_decl = '\n'.join('        ' + line for line in prelude)
+    pre_block = (pre_decl + '\n') if pre_decl else ''
+    kernel_hdr = f'T.Kernel({grid}, threads={threads}) as {kernel_var}' if grid is not None else kernel_var
+    call_args = params if call is None else call
+    pre_run = ''.join(f'    {line}\n' for line in pre_call)
+    if dynamic_threads:
+        return (
+            f"def build(threads, configs):\n"
+            f"    @tilelang.jit(pass_configs=configs)\n"
+            f"    def kern():\n"
+            f"{pre_block}"
+            f"        @T.prim_func\n"
+            f"        def main({signature}):\n"
+            f"            with {kernel_hdr}:\n"
+            f"{body}\n"
+            f"        return main\n"
+            f"    return kern()\n\n\n"
+            f"_KERNELS = {{}}\n\n\n"
+            f"def launch({params}, options):\n"
+            f"    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))\n"
+            f"    if key not in _KERNELS:\n"
+            f"        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))\n"
+            f"{pre_run}"
+            f"    _KERNELS[key]({call_args})"
+        )
+    return (
+        f"def build(configs):\n"
+        f"    @tilelang.jit(pass_configs=configs)\n"
+        f"    def kern():\n"
+        f"{pre_block}"
+        f"        @T.prim_func\n"
+        f"        def main({signature}):\n"
+        f"            with {kernel_hdr}:\n"
+        f"{body}\n"
+        f"        return main\n"
+        f"    return kern()\n\n\n"
+        f"_KERNELS = {{}}\n\n\n"
+        f"def launch({params}, options):\n"
+        f"    key = repr(sorted(options.get('pass_configs', {{}}).items()))\n"
+        f"    if key not in _KERNELS:\n"
+        f"        _KERNELS[key] = build(options.get('pass_configs'))\n"
+        f"{pre_run}"
+        f"    _KERNELS[key]({call_args})"
+    )
 
 
 def pair_variants(params, backend):

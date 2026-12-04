@@ -24,8 +24,7 @@ Inputs are small integers and every partial sum is an integer the
 accumulator and the output dtype hold exactly, so the float64 conv2d
 reference is exact and the comparison is bit for bit.
 """
-from .base import (CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, legalize_cutile_configs,
-                   pair_variants)
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import mma_k_min, warp_partition
 
@@ -75,13 +74,7 @@ class ConvSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         target = params['cfg_target']
         hip = target in HIP_TARGETS
         dt = params['dt']
@@ -155,19 +148,6 @@ class ConvSlice(Slice):
         return {'backend': backend, 'acc': acc, 'out_dt': params['out_dt'], 'in_dt': dt, 'oh': oh, 'ow': ow,
                 'm': m, 'kd': kd, 'bound': bound, 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        elif backend == 'cutile':
-            first = (f"o{params['opt']}", {'opt_level': params['opt'], **config})
-            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {k: params[k] for k in ('batch', 'h', 'w', 'c', 'f', 'ks', 'stride', 'dil', 'pad', 'trans_w')} | {
             'oh': plan['oh'], 'ow': plan['ow'], 'm': plan['m'], 'kd': plan['kd'], 'out_dt': plan['out_dt']}
@@ -177,67 +157,23 @@ class ConvSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         lo, hi = VALUES[params['values']]
-        in_torch, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            "    P = PLAN",
-            f"    x = _slice_values((P['batch'], P['h'], P['w'], P['c']), {lo}, {hi}, 0, seed, 1)",
-            f"    w = _slice_values((P['ks'], P['ks'], P['c'], P['f']), {lo}, {hi}, 0, seed, 2)",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x, w)',
-            f'    X = _slice_storage(x, {in_torch!r})',
-            "    wflat = w.reshape(P['kd'], P['f'])",
-            f"    Wt = _slice_storage(wflat.T.contiguous() if P['trans_w'] else wflat, {in_torch!r})",
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f"            storage, out = _slice_output((P['m'], P['f']), {out_torch!r}, {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, Wt, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=conv variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=conv variant={label}')",
-            "            _slice_compare(out, expected, f'slice=conv variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        in_torch = DTYPES[params['dt']].torch
+        setup = [
+            "P = PLAN",
+            f"x = _slice_values((P['batch'], P['h'], P['w'], P['c']), {lo}, {hi}, 0, seed, 1)",
+            f"w = _slice_values((P['ks'], P['ks'], P['c'], P['f']), {lo}, {hi}, 0, seed, 2)",
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, w)',
+            f'X = _slice_storage(x, {in_torch!r})',
+            "wflat = w.reshape(P['kd'], P['f'])",
+            f"Wt = _slice_storage(wflat.T.contiguous() if P['trans_w'] else wflat, {in_torch!r})",
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        if backend == 'cutile':
-            return self.cutile_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            out_shape="(P['m'], P['f'])", launch_call='launch(X, Wt, out, options)',
+        )
 
     # ---- cuTile ---------------------------------------------------------------
     def cutile_kernel(self, params, plan):
@@ -344,28 +280,11 @@ class ConvSlice(Slice):
             body += [f'for i, j in T.Parallel({bm}, {bn}):',
                      f'    if by * {bm} + i < {m} and bx * {bn} + j < {f}:',
                      f'        {oname}[by * {bm} + i, bx * {bn} + j] = T.cast(Cl[i, j], "{out_t}")']
-        inner = '\n'.join('                ' + line for line in '\n'.join(body).split('\n'))
         o_view = (f'out.view({n}, {oh}, {ow}, {f})' if params['oview'] == 'alias' else 'out')
         w_view = (f'Wt.view({wshape4})' if params['wview'] == 'alias' else 'Wt')
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(X: T.Tensor(({n}, {h}, {w}, {c}), "{dt}"), {w_arg}, {o_arg}):
-            with T.Kernel(T.ceildiv({f}, {bn}), T.ceildiv({m}, {bm}), threads=threads) as (bx, by):
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, Wt, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, {w_view}, {o_view})'''
+        sig = f'X: T.Tensor(({n}, {h}, {w}, {c}), "{dt}"), {w_arg}, {o_arg}'
+        return tilelang_launch(sig, '\n'.join(body).split('\n'), f'T.ceildiv({f}, {bn}), T.ceildiv({m}, {bm})',
+                               params='X, Wt, out', call=f'X, {w_view}, {o_view}', kernel_var='(bx, by)')
 
     # ---- Triton ---------------------------------------------------------------
     def triton_kernel(self, params, plan):

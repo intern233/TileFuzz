@@ -268,6 +268,31 @@ class TestResearchPillars(unittest.TestCase):
         restored.restore(snap)
         self.assertEqual(restored.bandit_stats(), sched.bandit_stats())
 
+    def test_modular_runtime_and_stale_global_core_filter(self):
+        from tilefuzz.slices.runtime import runtime_sources
+
+        # Non-math Triton/TileLang omit both math & cuTile runtime blocks; cuTile includes cuTile helpers.
+        tr_core = runtime_sources("triton", math=False)
+        self.assertNotIn("def _slice_cutile_launch", tr_core)
+        self.assertNotIn("def _slice_meval", tr_core)
+        ct_core = runtime_sources("cutile", math=False)
+        self.assertIn("def _slice_cutile_launch", ct_core)
+        self.assertNotIn("def _slice_meval", ct_core)
+        tr_math = runtime_sources("triton", math=True)
+        self.assertIn("def _slice_meval", tr_math)
+        self.assertNotIn("def _slice_cutile_launch", tr_math)
+
+        # Restoring a legacy snapshot drops coarse cfg_target-only global_cores while keeping real flag cores.
+        sched = SliceScheduler("triton", names=("cast",), scheduler_mode="bayesian")
+        snap = sched.snapshot()
+        snap["global_cores"] = [
+            [{"cfg_target": "sm80"}, "triton_pass_failure:stale"],
+            [{"cfg_target": "sm90", "cfg_opt_extra": "ws_on"}, "triton_pass_failure:real"],
+        ]
+        sched.restore(snap)
+        self.assertEqual(len(sched.global_cores), 1)
+        self.assertEqual(sched.global_cores[0][1], "triton_pass_failure:real")
+
 
 if __name__ == "__main__":
     unittest.main()

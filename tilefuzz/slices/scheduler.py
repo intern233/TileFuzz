@@ -799,7 +799,12 @@ class SliceScheduler:
         self.avoided = Counter(
             {(entry[0], entry[1]): entry[2] for entry in avoided} if isinstance(avoided, list) else {}
         )
-        self.global_cores = [[dict(k), b] for k, b in data.get("global_cores", [])]
+        # Drop stale target-only global cores (e.g., from pre-e8895d8 snapshots).
+        self.global_cores = [
+            [dict(k), b]
+            for k, b in data.get("global_cores", [])
+            if any(key != "cfg_target" for key in k)
+        ]
         self.global_bucket_hits = Counter(data.get("global_bucket_hits", {}))
         bandits = data.get("bandits")
         if isinstance(bandits, dict):

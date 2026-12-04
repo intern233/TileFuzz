@@ -32,7 +32,7 @@ to a narrower output dtype). Outputs are compared bit for bit.
 """
 import math
 
-from .base import GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, pair_variants
+from .base import HIP_TARGETS, Slice, pair_variants
 from .dtypes import DTYPES
 from .gemm import warp_partition
 
@@ -56,6 +56,7 @@ def dims(params):
 class DecodeSlice(Slice):
     name = 'decode'
     backends = ('tilelang', 'triton')
+    math_runtime = True
     SIMPLEST = {'layout': 'paged', 'gather': 'tile', 'table': 'ident', 'splits': 1, 'combine': 'twopass',
                 'lens': 'full', 'grp': 1, 'hk': 1, 'b': 1}
 
@@ -76,13 +77,7 @@ class DecodeSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         params['bh'] = max(params['bh'], params['grp'])  # one tile holds the group's query heads
         if params['layout'] == 'contig':
             params['gather'], params['table'] = 'tile', 'ident'
@@ -117,16 +112,6 @@ class DecodeSlice(Slice):
                 'chunk': chunk, 'padded': padded, 'pages': pages, 'h': params['hk'] * params['grp'],
                 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {'b': params['b'], 'hk': params['hk'], 'grp': params['grp'], 'h': plan['h'], 'd': params['d'],
                 'page': params['page'], 'splits': params['splits'], 'layout': params['layout'],
@@ -138,72 +123,33 @@ class DecodeSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
-        torch_dt, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
+        params, plan = self.validated_plan(program)
+        torch_dt = DTYPES[params['dt']].torch
         nnz = params['nnz']
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            CACHE, '', REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            '    P = PLAN',
-            f"    q = _slice_sparse((P['b'] * P['h'], P['d']), {nnz}, seed, 1).reshape(P['b'], P['h'], P['d'])",
-            f"    k = _slice_sparse((P['b'] * P['padded'] * P['hk'], P['d']), {nnz}, seed, 2).reshape("
+        setup = [
+            'P = PLAN',
+            f"q = _slice_sparse((P['b'] * P['h'], P['d']), {nnz}, seed, 1).reshape(P['b'], P['h'], P['d'])",
+            f"k = _slice_sparse((P['b'] * P['padded'] * P['hk'], P['d']), {nnz}, seed, 2).reshape("
             "P['b'], P['padded'], P['hk'], P['d'])",
-            "    v = _slice_values((P['b'], P['padded'], P['hk'], P['d']), -4, 4, 0, seed, 3)",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(q, k, v)',
-            '    kc, vc, table = cache(k, v, seed)',
-            f'    Q, Kc, Vc = (_slice_storage(t, {torch_dt!r}) for t in (q, kc, vc))',
-            "    Tab = torch.tensor(table, dtype=torch.int32, device='cuda')",
-            "    Lens = torch.tensor(P['lens'], dtype=torch.int32, device='cuda')",
-            "    shape = (P['b'], P['h'], P['splits'])",
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            "            Acc = torch.zeros(shape + (P['d'],), dtype=torch.float32, device='cuda')",
-            "            L = torch.zeros(shape, dtype=torch.float32, device='cuda')",
-            "            M = torch.zeros(shape, dtype=torch.float32, device='cuda')",
-            f"            storage, out = _slice_output((P['b'], P['h'], P['d']), {out_torch!r}, {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(Q, Kc, Vc, Tab, Lens, Acc, L, M, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=decode variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=decode variant={label}')",
-            "            _slice_compare(out, expected, f'slice=decode variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+            "v = _slice_values((P['b'], P['padded'], P['hk'], P['d']), -4, 4, 0, seed, 3)",
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(q, k, v)',
+            'kc, vc, table = cache(k, v, seed)',
+            f'Q, Kc, Vc = (_slice_storage(t, {torch_dt!r}) for t in (q, kc, vc))',
+            "Tab = torch.tensor(table, dtype=torch.int32, device='cuda')",
+            "Lens = torch.tensor(P['lens'], dtype=torch.int32, device='cuda')",
+            "shape = (P['b'], P['h'], P['splits'])",
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        pre_run = [
+            "Acc = torch.zeros(shape + (P['d'],), dtype=torch.float32, device='cuda')",
+            "L = torch.zeros(shape, dtype=torch.float32, device='cuda')",
+            "M = torch.zeros(shape, dtype=torch.float32, device='cuda')",
+        ]
+        return self.render_harness(
+            program, config, plan=plan, extra_defs=(CACHE,), reference=REFERENCE,
+            setup=setup, pre_run=pre_run, out_shape="(P['b'], P['h'], P['d'])",
+            launch_call='launch(Q, Kc, Vc, Tab, Lens, Acc, L, M, out, options)',
+        )
 
     def cache_shape(self, params, plan):
         if params['layout'] == 'paged':

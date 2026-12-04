@@ -41,8 +41,7 @@ rows past the length); the two-stage output kernel's prefix loop runs
 ct.bid(0) trips. Outputs past a length are kept by a read-modify-write
 of the output tile or dropped by a ct.scatter whose rows go out of bounds.
 """
-from .base import CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, legalize_cutile_configs, \
-    pair_variants
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import warp_partition
 
@@ -85,13 +84,7 @@ class LinattnSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         params['bv'] = min(params['bv'], params['dv'])
         if params['form'] == 'twostage':
             params['bv'] = params['dv']  # one program per chunk takes every value column
@@ -126,19 +119,6 @@ class LinattnSlice(Slice):
         return {'backend': backend, 'in_dt': params['dt'], 'out_dt': params['out_dt'], 'lens': lens,
                 'padded': padded, 'chunks': chunks, 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        elif backend == 'cutile':
-            first = (f"o{params['opt']}", {'opt_level': params['opt'], **config})
-            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {'b': params['b'], 'h': params['h'], 'dk': params['dk'], 'dv': params['dv'], 'bc': params['bc'],
                 'layout': params['layout'], 'out_dt': plan['out_dt'],
@@ -149,68 +129,24 @@ class LinattnSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
-        torch_dt, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
-        nnz = params['nnz']
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            INPUTS, '', REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            '    P = PLAN',
-            f'    q, k, v = inputs({nnz}, seed)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(q, k, v)',
-            f'    Q, K, V = (_slice_storage(stored(t), {torch_dt!r}) for t in (q, k, v))',
-            "    Lens = torch.tensor(P['lens'], dtype=torch.int32, device='cuda')",
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            "            H = torch.zeros((P['b'], P['h'], P['chunks'], P['dk'], P['dv']), dtype=torch.float32, "
-            "device='cuda')",
-            f"            storage, out = _slice_output((P['b'], P['padded'], P['h'], P['dv']), {out_torch!r}, "
-            f"{GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(Q, K, V, Lens, H, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=linattn variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=linattn variant={label}')",
-            "            _slice_compare(out, expected, f'slice=linattn variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        params, plan = self.validated_plan(program)
+        torch_dt = DTYPES[params['dt']].torch
+        setup = [
+            'P = PLAN',
+            f'q, k, v = inputs({params["nnz"]}, seed)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(q, k, v)',
+            f'Q, K, V = (_slice_storage(stored(t), {torch_dt!r}) for t in (q, k, v))',
+            "Lens = torch.tensor(P['lens'], dtype=torch.int32, device='cuda')",
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        if backend == 'cutile':
-            return self.cutile_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        pre_run = [
+            "H = torch.zeros((P['b'], P['h'], P['chunks'], P['dk'], P['dv']), dtype=torch.float32, device='cuda')",
+        ]
+        return self.render_harness(
+            program, config, plan=plan, extra_defs=(INPUTS,), reference=REFERENCE,
+            setup=setup, pre_run=pre_run, out_shape="(P['b'], P['padded'], P['h'], P['dv'])",
+            launch_call='launch(Q, K, V, Lens, H, out, options)',
+        )
 
     def input_shape(self, params, plan, d):
         if params['layout'] == 'bthd':
@@ -285,27 +221,11 @@ class LinattnSlice(Slice):
             body = (load('Q', 'Qs', bc, 0, dk) + load('K', 'Ks', bc, 0, dk)
                     + load('V', 'Vs', bc, 'bv0', bv) + intra + cast_state('Sf', 'Ss') + outputs('bv0') + update('Sf'))
             lines = common + ['n = Lens[bb]', 'T.clear(Sf)', f'for c in {loop}:'] + ['    ' + x for x in body]
-            kernel = '\n'.join('                ' + line for line in [f'bv0 = bx * {bv}'] + lines)
-            return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(Q: T.Tensor({qshape}, "{dt}"), K: T.Tensor({qshape}, "{dt}"), V: T.Tensor({vshape}, "{dt}"),
-                 Lens: T.Tensor(({b},), "int32"), O: T.Tensor({oshape}, "{out_t}")):
-            with T.Kernel({nvb}, {h}, {b}, threads=threads) as (bx, hh, bb):
-{kernel}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(Q, K, V, Lens, H, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](Q, K, V, Lens, out)'''
+            sig = (f'Q: T.Tensor({qshape}, "{dt}"), K: T.Tensor({qshape}, "{dt}"), V: T.Tensor({vshape}, "{dt}"), '
+                   f'Lens: T.Tensor(({b},), "int32"), O: T.Tensor({oshape}, "{out_t}")')
+            return tilelang_launch(sig, [f'bv0 = bx * {bv}'] + lines, f'{nvb}, {h}, {b}',
+                                   params='Q, K, V, Lens, H, out', call='Q, K, V, Lens, out',
+                                   kernel_var='(bx, hh, bb)')
         # twostage: chunk states, then per-chunk outputs over the prefix of states
         stage1 = (state + ['n = Lens[bb]', f'if {t0} < n:']
                   + ['    ' + x for x in load('K', 'Ks', bc, 0, dk) + load('V', 'Vs', bc, 0, dv)

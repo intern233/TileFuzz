@@ -21,7 +21,7 @@ each output and reduce their partial sums by
 Inputs are small integers and every partial sum is exact in the
 accumulator, so the reference is exact and the comparison bit for bit.
 """
-from .base import GUARD, IMPORTS, Slice, launch_options
+from .base import Slice, launch_options, tilelang_launch
 from .dtypes import DTYPES
 
 DTS = ('f16', 'bf16', 'f32')
@@ -48,13 +48,7 @@ class ThreadSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         red = params['red']
         size = DTYPES[params['dt']].bits // 8
         # a vector of tk elements is at most one 16-byte transaction
@@ -105,58 +99,21 @@ class ThreadSlice(Slice):
         return {'n': plan['n'], 'k': plan['k'], 'out_dt': plan['out_dt']}
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         lo, hi = VALUES[params['values']]
-        in_torch, out_torch = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
+        in_torch = DTYPES[params['dt']].torch
         n, k = plan['n'], plan['k']
-        lines = [
-            'import sys', 'import torch', IMPORTS['tilelang'], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.tilelang_kernel(params, plan), '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'tilelang', 'none')",
-            f'    a = _slice_values(({k},), {lo}, {hi}, 0, seed, 1)',
-            f'    b = _slice_values(({n}, {k}), {lo}, {hi}, 0, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = b @ a',
-            f'    A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
-            f'    for label, options in {self.variants(params, "tilelang")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(({n},), {out_torch!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(A, B, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=thread variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=thread variant={label}')",
-            "            _slice_compare(out, expected, f'slice=thread variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'a = _slice_values(({k},), {lo}, {hi}, 0, seed, 1)',
+            f'b = _slice_values(({n}, {k}), {lo}, {hi}, 0, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = b @ a',
+            f'A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, reference='', setup=setup,
+            out_shape=f'({n},)', launch_call='launch(A, B, out, options)',
+        )
 
     def tilelang_kernel(self, params, plan):
         n, k = plan['n'], plan['k']
@@ -182,8 +139,9 @@ class ThreadSlice(Slice):
                     f'Co = T.alloc_fragment(({bm},), "{out_t}")',
                     'T.copy(acc, Co)',
                     f'T.copy(Co, C[bx * {bm}])']
-            kernel = f'T.Kernel(T.ceildiv({n}, {bm}), threads=threads) as bx'
-            return self._wrap(signature, kernel, body, params['threads'])
+            kernel = f'T.Kernel(T.ceildiv({n}, {bm}), threads={params["threads"]}) as bx'
+            return tilelang_launch(signature, body, grid=None, params='A, B, out',
+                                   kernel_var=kernel, dynamic_threads=False)
         bn, rt, tk = params['bn'], params['rt'], params['tk']
         block_k = rt * tk
         if params['tdim'] == '2d':
@@ -232,27 +190,5 @@ class ThreadSlice(Slice):
                      'T.reinterpret(T.uint64(0), dtype="handle")):',
                      f'    T.evaluate(T.tvm_thread_allreduce(T.uint32(1), {acc_ref}, True, red[0], tk, dtype="handle"))',
                      'if tk == 0:', f'    {guard}', f'        C[{row}] = T.cast(red[0], "{out_t}")']
-        return self._wrap(signature, kernel, body, None)
-
-    @staticmethod
-    def _wrap(signature, kernel, body, threads):
-        inner = '\n'.join('                ' + line for line in body)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with {kernel}:
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(A, B, out, options):
-    key = repr(sorted(options.get('pass_configs', {{}}).items()))
-    if key not in _KERNELS:
-        _KERNELS[key] = build({threads if threads is not None else None!r}, options.get('pass_configs'))
-    _KERNELS[key](A, B, out)'''
+        return tilelang_launch(signature, body, grid=None, params='A, B, out',
+                               kernel_var=kernel, dynamic_threads=False)

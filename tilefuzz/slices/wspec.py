@@ -31,7 +31,7 @@ The oracle is the compiler not failing on a valid
 program. Inputs are small integers and the reference is exact, so the
 comparison is bit for bit wherever the kernel does execute.
 """
-from .base import GUARD, IMPORTS, Slice, launch_options
+from .base import Slice, launch_options, tilelang_launch
 from .dtypes import DTYPES
 
 WS_TARGETS = ('sm90', 'sm100', 'sm120')
@@ -56,13 +56,7 @@ class WspecSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if params['cfg_target'] not in WS_TARGETS:
             params['cfg_target'] = 'sm90'  # mbarriers and T.ws need sm_90 or newer
         dt = params['dt']
@@ -125,58 +119,21 @@ class WspecSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
-        in_dt = params['dt']
-        in_torch, out_torch = DTYPES[in_dt].torch, DTYPES[plan['out_dt']].torch
+        params, plan = self.validated_plan(program)
+        in_torch = DTYPES[params['dt']].torch
         b_shape = "(P['n'], P['k'])" if params['trans_b'] else "(P['k'], P['n'])"
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.tilelang_kernel(params, plan), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params['cfg_target']!r}, {backend!r}, 'none')",
-            '    P = PLAN',
-            "    a = _slice_values((P['m'], P['k']), -2, 2, 0, seed, 1)",
-            f'    b = _slice_values({b_shape}, -2, 2, 0, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(a, b)',
-            f'    A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f"            storage, out = _slice_output((P['m'], P['n']), {out_torch!r}, {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(A, B, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=wspec variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=wspec variant={label}')",
-            "            _slice_compare(out, expected, f'slice=wspec variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            'P = PLAN',
+            "a = _slice_values((P['m'], P['k']), -2, 2, 0, seed, 1)",
+            f'b = _slice_values({b_shape}, -2, 2, 0, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(a, b)',
+            f'A, B = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            out_shape="(P['m'], P['n'])", launch_call='launch(A, B, out, options)',
+        )
 
     # ---- TileLang -------------------------------------------------------------
     def tilelang_kernel(self, params, plan):
@@ -296,27 +253,10 @@ class WspecSlice(Slice):
                      '    ' + gemm(f'As[{slot}, :, :]', f'Bs[{slot}, :, :]', 'Cl'), '    ' + arrive(empty)]
             body += ['    ' + line for line in inner]
             store(cons, 'Cl', col0, bn)
-        inner = '\n'.join('                ' + line for line in body)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(A: T.Tensor(({m}, {k}), "{dt}"), B: T.Tensor({b_shape}, "{dt}"),
-                 C: T.Tensor(({m}, {n}), "{out_t}")):
-            with T.Kernel(T.ceildiv({n}, {bn}), T.ceildiv({m}, {bm}), threads=threads) as (bx, by):
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(A, B, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](A, B, out)'''
+        sig = (f'A: T.Tensor(({m}, {k}), "{dt}"), B: T.Tensor({b_shape}, "{dt}"), '
+               f'C: T.Tensor(({m}, {n}), "{out_t}")')
+        return tilelang_launch(sig, body, f'T.ceildiv({n}, {bn}), T.ceildiv({m}, {bm})',
+                               params='A, B, out', kernel_var='(bx, by)')
 
 
 REFERENCE = '''def reference(a, b):

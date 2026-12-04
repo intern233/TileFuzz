@@ -6,7 +6,7 @@ focus here is the chain itself: three steps, each an operation in the
 current dtype followed by a conversion, over every storage and compute dtype
 the installed DSLs expose (bf16, fp8, fp64, 16/64-bit and unsigned ints).
 """
-from .base import zero, Slice, triton_offsets
+from .base import zero, Slice, tilelang_launch, triton_offsets
 from .dtypes import DTYPES
 
 
@@ -82,28 +82,6 @@ def tilelang_elementwise(slice_, params, plan, chain):
                            f'O: T.Tensor({tuple(plan["out_shape"]) if "out_shape" in plan else valid!r}, "{out_t}")',
                            lines)
 
-
-def tilelang_launch(signature, lines, grid='1'):
-    body = '\n'.join('                ' + line for line in lines)
-    return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({grid}, threads=threads) as bx:
-{body}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, Y, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, Y, out)'''
 
 
 def cutile_load(array, shape, padding='ZERO'):

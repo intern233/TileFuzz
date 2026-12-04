@@ -8,17 +8,15 @@ operations with unambiguous bit-level semantics. Uses exact reference checking
 """
 from .base import (
     CUTILE_OPT_LEVELS,
-    GUARD,
-    IMPORTS,
     Slice,
     cutile_dtype_knobs,
     legalize_cutile_configs,
     pair_variants,
+    tilelang_launch,
 )
-from .cast import cutile_launch, cutile_load, cutile_store, tilelang_launch
+from .cast import cutile_launch, cutile_load, cutile_store
 from .chain import cast_allowed
 from .dtypes import DTYPES
-from .runtime import SOURCES
 
 FLOAT_DTS = ("f16", "bf16", "f32", "f64", "f8e4", "f8e5")
 INT_DTS = ("i8", "i16", "i32", "i64", "u8")
@@ -99,6 +97,7 @@ def _cast_safe(src: str, dst: str, backend: str) -> bool:
 class SpecialSlice(Slice):
     name = "special"
     backends = ("triton", "tilelang", "cutile")
+    math_runtime = True
     pre_steps = 0
     post_steps = 0
     CONFIGS = ("cfg_ftz",)
@@ -123,13 +122,7 @@ class SpecialSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend == "cutile":
             cutile_dtype_knobs(params, ["dt", "out_dt"])
             legalize_cutile_configs(params)
@@ -337,17 +330,12 @@ class SpecialSlice(Slice):
         ])
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError("slice program parameters are not legalized")
+        params, plan = self.validated_plan(program)
         seed = config.input_seed if config is not None else 0
-        backend = program.backend
         dt, out_dt, op, n = plan["dt"], plan["out_dt"], plan["op"], plan["n"]
         xs, ys = _special_pair_values(dt, n, plan["regime"], seed)
         # Signed-zero checks apply to sign-sensitive float ops (neg, abs, mul, cast, select).
         signed_zero = DTYPES[out_dt].is_float and op in ("neg", "abs", "mul", "cast", "isnan_sel", "select_lt")
-        # In float add/sub, Inf + (-Inf) = NaN and finite exact values agree; signed zero on x + (-x) can vary under FMA/opt.
         plan_data = {
             "op": op,
             "dt": dt,
@@ -358,57 +346,22 @@ class SpecialSlice(Slice):
             "xs": xs,
             "ys": ys,
         }
-        lines = [
-            "import math",
-            "import sys",
-            "import torch",
-            IMPORTS[backend],
-            "",
-            SOURCES,
-            "",
-            "inf, nan = float('inf'), float('nan')",
-            f"PLAN = {plan_data!r}",
-            "",
-            self.kernel_source(params, plan, backend),
-            "",
-            self.reference(params, plan),
-            "",
-            "def main():",
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, {params.get('cfg_amd', 'none')!r})",
-            "    X_cpu = _slice_tensor(PLAN['xs'], PLAN['dt'], device='cpu')",
-            "    Y_cpu = _slice_tensor(PLAN['ys'], PLAN['dt'], device='cpu')",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            "    expected = reference(X_cpu, Y_cpu)",
-            "    want = _slice_values_of(expected, PLAN['out_dt'])",
-            "    X = X_cpu.cuda()",
-            "    Y = Y_cpu.cuda()",
-            f"    for label, options in {self.variants(params, backend)!r}:",
-            "        previous = None",
-            "        for run in range(2):",
-            f"            storage, out = _slice_output(({n},), PLAN['out_torch'], {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            "            try:",
-            "                launch(X, Y, out, options)",
-            "                torch.cuda.synchronize()",
-            "            except Exception as exc:",
-            "                _slice_reject(exc)",
-            "                raise",
-            "            if compile_only:",
-            "                break",
-            f"            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])",
-            "            if not bool((guard == 7).all()):",
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=special variant={label}')",
-            "            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):",
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=special variant={label}')",
-            "            got = _slice_values_of(out, PLAN['out_dt'])",
-            "            _slice_mcheck(got, want, f'slice=special variant={label}', PLAN['out_dt'], 0, PLAN['signed_zero'])",
-            "            previous = out.clone()",
-            "    print('ALL PASSED')",
-            "",
-            "if __name__ == '__main__':",
-            "    try:",
-            "        main()",
-            "    finally:",
-            "        _slice_lowering(globals())",
+        setup = [
+            "X_cpu = _slice_tensor(PLAN['xs'], PLAN['dt'], device='cpu')",
+            "Y_cpu = _slice_tensor(PLAN['ys'], PLAN['dt'], device='cpu')",
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            "expected = reference(X_cpu, Y_cpu)",
+            "want = _slice_values_of(expected, PLAN['out_dt'])",
+            "X = X_cpu.cuda()",
+            "Y = Y_cpu.cuda()",
         ]
-        return "\n".join(lines) + "\n"
+        check_lines = [
+            "got = _slice_values_of(out, PLAN['out_dt'])",
+            "_slice_mcheck(got, want, f'slice=special variant={label}', PLAN['out_dt'], 0, PLAN['signed_zero'])",
+        ]
+        return self.render_harness(
+            program, config, plan=plan, plan_data=plan_data,
+            plan_prelude=("inf, nan = float('inf'), float('nan')",),
+            extra_imports=("import math",), setup=setup, out_shape=f"({n},)",
+            out_dtype="PLAN['out_torch']", check_lines=check_lines,
+        )

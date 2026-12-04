@@ -26,9 +26,10 @@ sum is exact in float32 and the reference rounds once to the output dtype.
 Indices, weights and outputs are compared bit for bit; arrays are padded to
 whole token blocks and padding rows of every output must keep the canary 7.
 """
-from .base import CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, legalize_cutile_configs, \
-    pair_variants
+from .base import (CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, legalize_cutile_configs, pair_variants,
+                   tilelang_launch)
 from .dtypes import DTYPES
+from .runtime import runtime_sources
 
 RANGES = {'ties': 2, 'mid': 8, 'wide': 50}
 MASKED = -10000.0  # a selected column's logit after its round (the examples' sentinel)
@@ -63,13 +64,7 @@ class MoeSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         params['k'] = min(params['k'], params['experts'])
         if params['wmode'] == 'exp2' and params['vals'] == 'wide':
             params['vals'] = 'mid'  # weights within 2**-32 of each other stay exact in float32 sums
@@ -86,19 +81,6 @@ class MoeSlice(Slice):
         return {'backend': backend, 'in_dt': params['ldt'], 'out_dt': params['out_dt'], 'tokens': T,
                 'padded': padded, 'blocks': blocks, 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        elif backend == 'cutile':
-            first = (f"o{params['opt']}", {'opt_level': params['opt'], **config})
-            second = (f"o{params['opt2']}", {'opt_level': params['opt2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def plan_data(self, params, plan):
         return {'experts': params['experts'], 'k': params['k'], 'd': params['d'], 'tokens': plan['tokens'],
                 'padded': plan['padded'], 'range': RANGES[params['vals']], 'wmode': params['wmode'],
@@ -109,16 +91,12 @@ class MoeSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
+        params, plan = self.validated_plan(program)
         backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
         seed = config.input_seed if config is not None else 0
         ldt, ydt, out_t = DTYPES[params['ldt']].torch, DTYPES[params['ydt']].torch, DTYPES[plan['out_dt']].torch
         lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
+            'import sys', 'import torch', IMPORTS[backend], '', runtime_sources(backend), '',
             f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
             INPUTS, '', REFERENCE, '',
             'def main():',
@@ -166,13 +144,6 @@ class MoeSlice(Slice):
         ]
         return '\n'.join(lines) + '\n'
 
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        if backend == 'cutile':
-            return self.cutile_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
-
     def y_shape(self, params, plan):
         E, Tp, d = params['experts'], plan['padded'], params['d']
         return (E, Tp, d) if params['ylayout'] == 'etd' else (Tp, E, d)
@@ -209,27 +180,10 @@ class MoeSlice(Slice):
                   'T.clear(acc)', f'for r in {loop}:'] + ['    ' + x for x in body]
                  + [f'for i, e in T.Parallel({bt}, {D}):', f'    if {row} < {T}:',
                     f'        O[{row}, e] = T.cast(acc[i, e], "{out_t}")'])
-        kernel = '\n'.join('                ' + line for line in lines)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main(L: T.Tensor(({Tp}, {E}), "{ldt}"), Y: T.Tensor({yshape}, "{ydt}"), Idx: T.Tensor(({Tp}, {K}), "int32"),
-                 W: T.Tensor(({Tp}, {K}), "float32"), O: T.Tensor(({Tp}, {D}), "{out_t}")):
-            with T.Kernel({blocks}, threads=threads) as bx:
-{kernel}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(L, Y, idx, w, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](L, Y, idx, w, out)'''
+        sig = (f'L: T.Tensor(({Tp}, {E}), "{ldt}"), Y: T.Tensor({yshape}, "{ydt}"), '
+               f'Idx: T.Tensor(({Tp}, {K}), "int32"), W: T.Tensor(({Tp}, {K}), "float32"), '
+               f'O: T.Tensor(({Tp}, {D}), "{out_t}")')
+        return tilelang_launch(sig, lines, str(blocks), params='L, Y, idx, w, out')
 
     # ---- Triton ---------------------------------------------------------------
     def triton_kernel(self, params, plan):

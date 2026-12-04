@@ -158,13 +158,7 @@ class LoopSlice(Slice):
 
     # ---- legalization -------------------------------------------------------
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend == 'cutile':
             return self.legalize_cutile(params)
         shape = parse_shape(params['shape'])

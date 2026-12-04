@@ -42,7 +42,7 @@ add one step kind:
 The reference treats it as the identity. There is no scope knob: Triton
 and cuTile choose where a tile lives.
 """
-from .base import CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, legalize_cutile_configs
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import warp_partition
 
@@ -91,13 +91,7 @@ class ComposeSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend != 'tilelang':
             return self.legalize_tile(params, backend)
         target = params['cfg_target']
@@ -213,84 +207,29 @@ class ComposeSlice(Slice):
             return bound * (bn if arg == 0 else bm)
         return bound
 
-    def variants(self, params, backend):
-        if backend == 'triton':
-            return [(f"w{params['warps']}", {'num_warps': params['warps'], **launch_options(params, backend)})]
-        if backend == 'cutile':
-            return [(f"o{params['opt']}", {'opt_level': params['opt'], **launch_options(params, backend)})]
-        return [(f"t{params['threads']}", {'threads': params['threads'], **launch_options(params, backend)})]
-
     def plan_data(self, params, plan):
         return {'steps': plan['steps'], 'bm': params['bm'], 'bn': params['bn'], 'mma_dt': params['mma_dt'],
                 'out_dt': plan['out_dt'], 'affine': AFFINE}
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         mag = 1 if params['values'] == 'unit' else 2
         m, n = plan['m'], plan['n']
-        in_torch, out_torch = DTYPES[params['in_dt']].torch, DTYPES[plan['out_dt']].torch
+        in_torch = DTYPES[params['in_dt']].torch
         mma_torch = DTYPES[params['mma_dt']].torch
-        zero_out = params['store'] == 'atomic'
-        backend = program.backend
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            f'    x = _slice_values(({m}, {n}), {-mag}, {mag}, 0, seed, 1)',
-            f'    w = _slice_values(({n}, {n}), -1, 1, 0, seed, 2)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x, w)',
-            f'    X, W = _slice_storage(x, {in_torch!r}), _slice_storage(w, {mma_torch!r})',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(({m}, {n}), {out_torch!r}, {GUARD})',
+        setup = [
+            f'x = _slice_values(({m}, {n}), {-mag}, {mag}, 0, seed, 1)',
+            f'w = _slice_values(({n}, {n}), -1, 1, 0, seed, 2)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, w)',
+            f'X, W = _slice_storage(x, {in_torch!r}), _slice_storage(w, {mma_torch!r})',
         ]
-        if zero_out:
-            lines.append('            out.zero_()')
-        lines += [
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, W, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=compose variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=compose variant={label}')",
-            "            _slice_compare(out, expected, f'slice=compose variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
-        ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        if backend == 'cutile':
-            return self.cutile_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            out_shape=f'({m}, {n})', launch_call='launch(X, W, out, options)',
+            post_alloc=('out.zero_()',) if params['store'] == 'atomic' else (),
+        )
 
     def triton_kernel(self, params, plan):
         bm, bn, m = params['bm'], params['bn'], plan['m']
@@ -452,26 +391,7 @@ class ComposeSlice(Slice):
             body += [f'for i, j in T.Parallel({bm}, {bn}):', f'    O[bx * {bm} + i, j] = T.cast({cur}[i, j], "{out_t}")']
         signature = (f'X: T.Tensor(({m}, {n}), "{in_t}"), W: T.Tensor(({n}, {n}), "{mma_t}"), '
                      f'O: T.Tensor(({m}, {n}), "{out_t}")')
-        inner = '\n'.join('                ' + line for line in body)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({params['blocks']}, threads=threads) as bx:
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, W, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, W, out)'''
+        return tilelang_launch(signature, body, str(params['blocks']), params='X, W, out')
 
 
 REFERENCE = '''def reference(x, w):

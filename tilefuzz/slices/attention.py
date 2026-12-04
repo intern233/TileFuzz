@@ -21,7 +21,7 @@ outputs are compared bit for bit.
 """
 import math
 
-from .base import CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import warp_partition
 
@@ -32,6 +32,7 @@ OUTS = ('f32', 'f16', 'bf16')
 class AttentionSlice(Slice):
     name = 'attention'
     backends = ('triton', 'tilelang', 'cutile')
+    math_runtime = True
     SIMPLEST = {'sq': 32, 'sk': 64, 'd': 32, 'bm': {'triton': 32, 'tilelang': 32, 'cutile': 32},
                 'bn': {'triton': 32, 'tilelang': 32, 'cutile': 32}}
 
@@ -60,13 +61,7 @@ class AttentionSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         params['bm'] = min(params['bm'], params['sq'])
         params['bn'] = min(params['bn'], params['sk'])
         if not params['causal']:
@@ -110,59 +105,21 @@ class AttentionSlice(Slice):
         return {'causal': params['causal'], 'out_dt': plan['out_dt'], 'sqv': plan['sqv'], 'skv': plan['skv']}
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        backend = program.backend
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         sqv, skv, d = plan['sqv'], plan['skv'], params['d']
-        from .base import IMPORTS
-        from .runtime import SOURCES
         torch_dt = DTYPES[params['dt']].torch
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            f'    q = _slice_sparse(({sqv}, {d}), {params["nnz"]}, seed, 1)',
-            f'    k = _slice_sparse(({skv}, {d}), {params["nnz"]}, seed, 2)',
-            f'    v = _slice_values(({skv}, {d}), -4, 4, 0, seed, 3)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(q, k, v)',
-            f'    Q, K, V = (_slice_storage(t, {torch_dt!r}) for t in (q, k, v))',
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(tuple(expected.shape), {DTYPES[plan["out_dt"]].torch!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(Q, K, V, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            f"                raise RuntimeError(f'WRONG RESULT: output canary modified by slice={self.name} variant={{label}}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice={self.name} variant={{label}}')",
-            f"            _slice_compare(out, expected, f'slice={self.name} variant={{label}}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'q = _slice_sparse(({sqv}, {d}), {params["nnz"]}, seed, 1)',
+            f'k = _slice_sparse(({skv}, {d}), {params["nnz"]}, seed, 2)',
+            f'v = _slice_values(({skv}, {d}), -4, 4, 0, seed, 3)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(q, k, v)',
+            f'Q, K, V = (_slice_storage(t, {torch_dt!r}) for t in (q, k, v))',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            launch_call='launch(Q, K, V, out, options)',
+        )
 
     # ---- Triton --------------------------------------------------------------
     def triton_kernel(self, params, plan):
@@ -253,26 +210,7 @@ class AttentionSlice(Slice):
                  f'        O[bx * {bm} + i, j] = T.cast({quotient}, "{out_t}")']
         signature = (f'Q: T.Tensor(({sqv}, {d}), "{dt}"), K: T.Tensor(({skv}, {d}), "{dt}"), '
                      f'V: T.Tensor(({skv}, {d}), "{dt}"), O: T.Tensor(({sqv}, {d}), "{out_t}")')
-        body = '\n'.join('                ' + line for line in lines)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel(T.ceildiv({sqv}, {bm}), threads=threads) as bx:
-{body}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(Q, K, V, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](Q, K, V, out)'''
+        return tilelang_launch(signature, lines, f'T.ceildiv({sqv}, {bm})', params='Q, K, V, out')
 
     # ---- cuTile --------------------------------------------------------------
     def cutile_kernel(self, params, plan):

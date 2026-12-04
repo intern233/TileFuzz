@@ -54,9 +54,10 @@ def semantics(program, config=None):
     code = code.replace(kernel_rw, '<kernel>').replace(kernel, '<kernel>')
     # Drop PDL extra import added by pdl_rewrite (pure lowering)
     code = code.replace('import triton.language.extra.cuda  # noqa: F401 (tl.extra.cuda.gdc_*)\n', '')
-    # the cuTile prelude (its launch loader) belongs to the DSL, not to the computation
-    from .runtime import CUTILE_IMPORT
+    # the cuTile prelude (its launch loader) and cuTile-only runtime helpers belong to the DSL, not to the computation
+    from .runtime import CUTILE_IMPORT, SOURCES_CUTILE
     code = code.replace(CUTILE_IMPORT, 'import cuda.tile as ct')
+    code = code.replace('\n\n' + SOURCES_CUTILE, '').replace(SOURCES_CUTILE, '')
     lines = [line for line in code.splitlines() if not _LOWERING_LINE.match(line)]
     text = '\n'.join(lines)
     # A program that divides no integer does not depend on the rounding of

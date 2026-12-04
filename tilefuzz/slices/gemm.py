@@ -5,7 +5,8 @@ int8, tf32), per operand layout and per software pipeline. Inputs are small
 integers or dyadic values, so every accumulator stays exact and the float64
 product is the reference. An epilogue chain then converts the accumulator.
 """
-from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, cutile_dtype_knobs, legalize_cutile_configs, zero
+from .base import (CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, cutile_dtype_knobs, legalize_cutile_configs, pair_variants,
+                   tilelang_launch, zero)
 from .chain import backend_ops, cast_allowed, cast_domain, legalize_steps
 from .dtypes import DTYPES, STORAGE, Domain, value_regimes
 from tilefuzz.backends.inspect_dsl import declared_parameters
@@ -83,13 +84,7 @@ class GemmSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend == 'cutile':
             cutile_dtype_knobs(params, ('mma_dt', 'out_dt', 'post1_dt', 'post2_dt'))
             legalize_cutile_configs(params)
@@ -197,9 +192,7 @@ class GemmSlice(Slice):
             from .chain import BINARY
             if not any(op == 'half' or (op in BINARY and source == 'const') for op, _, _, source, _ in post):
                 params['scalars'] = 0
-        if not params['pair']:
-            first, second = {'triton': ('warps', 'warps2'), 'cutile': ('opt', 'opt2')}.get(backend, ('threads', 'threads2'))
-            params[second] = params[first]
+        pair_variants(params, backend)
         return plan
 
     def input_shapes(self, plan):
@@ -371,27 +364,8 @@ class GemmSlice(Slice):
                   f'        O[by * {bm} + i, bx * {bn} + j] = T.cast({post}, "{out_t}")']
         signature = (f'A: T.Tensor({a_shape!r}, "{mma}"), B: T.Tensor({b_shape!r}, "{mma}"), '
                      f'O: T.Tensor(({mv}, {nv}), "{out_t}")')
-        body = '\n'.join('                ' + line for line in lines)
         grid = f'T.ceildiv({nv}, {bn}), T.ceildiv({mv}, {bm})'
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({grid}, threads=threads) as (bx, by):
-{body}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, Y, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, Y, out)'''
+        return tilelang_launch(signature, lines, grid, kernel_var='(bx, by)')
 
 
 def cutile_output_tile(params, tile):

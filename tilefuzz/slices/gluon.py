@@ -34,7 +34,7 @@ type); a step that would leave that range is replaced by a conversion.
 Rows past the row count load as zero (masked load, or a where on a padded
 load whose padding is garbage) and must keep the canary 7.
 """
-from .base import AMD_CONFIGS, Slice, launch_options
+from .base import Slice
 from .dtypes import DTYPES
 
 OPS = ('convert', 'smem', 'smemT', 'halves', 'rowmax', 'colsum', 'scan', 'rscan', 'gather', 'pairswap', 'mma',
@@ -115,13 +115,7 @@ class GluonSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if params['mask'] != 'async':
             params['asl'] = ASYNC_SHARED[0]   # no asynchronous load: the layout is inert
         elif params['dt'] in ('f16', 'bf16'):
@@ -195,9 +189,6 @@ class GluonSlice(Slice):
             new = bound
         return new if new < F32_EXACT else None
 
-    def variants(self, params, backend):
-        return [(f"w{params['warps']}", {'num_warps': params['warps'], **launch_options(params, backend)})]
-
     def plan_data(self, params, plan):
         steps = [(params[f'op{i}'], params[f'l{i}']) for i in range(1, params['steps'] + 1)]
         return {'rows': plan['rows'], 'padded': plan['padded'], 'bm': params['bm'], 'bn': params['bn'],
@@ -208,57 +199,21 @@ class GluonSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        from .base import IMPORTS
-        seed = config.input_seed if config is not None else 0
-        in_t, out_t = DTYPES[params['dt']].torch, DTYPES[plan['out_dt']].torch
-        lines = [
-            'import sys', 'import torch', IMPORTS['triton'], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan), '',
-            INPUTS, '', REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'triton', 'none')",
-            '    P = PLAN',
-            '    x, w = inputs(seed)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    want = reference(x, w)',
-            f'    X = _slice_storage(x, {in_t!r})',
-            "    W16, W32 = _slice_storage(w, 'float16'), _slice_storage(w, 'float32')",
-            f'    for label, options in {self.variants(params, "triton")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f"            so, out = _slice_output((P['padded'], P['bn']), {out_t!r}, 16)",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, W16, W32, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            '            guard = torch.cat([so[:16].float(), so[-16:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=gluon variant={label}')",
-            '            result = out.double().cpu()',
-            '            if previous is not None and not torch.equal(previous, result):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=gluon variant={label}')",
-            "            _slice_compare(out, want, f'slice=gluon variant={label}')",
-            '            previous = result',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        params, plan = self.validated_plan(program)
+        in_t = DTYPES[params['dt']].torch
+        setup = [
+            'P = PLAN',
+            'x, w = inputs(seed)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x, w)',
+            f'X = _slice_storage(x, {in_t!r})',
+            "W16, W32 = _slice_storage(w, 'float16'), _slice_storage(w, 'float32')",
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, extra_defs=(INPUTS,), reference=REFERENCE,
+            setup=setup, out_shape="(P['padded'], P['bn'])",
+            launch_call='launch(X, W16, W32, out, options)',
+        )
 
     def kernel_source(self, params, plan, backend='triton'):
         p = params

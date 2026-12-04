@@ -24,7 +24,7 @@ every intermediate is tracked, so the reference is exact.
 """
 import math
 
-from .base import GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options
+from .base import HIP_TARGETS, Slice, launch_options, tilelang_launch
 from .dtypes import DTYPES
 
 DTS = ('f32', 'i32', 'f16', 'bf16', 'f64', 'i64', 'i16', 'i8')
@@ -83,13 +83,7 @@ class WarpSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if params['op2'] == 'none':
             params['op3'] = 'none'
         integer = DTYPES[params['dt']].kind == 'int'
@@ -143,60 +137,21 @@ class WarpSlice(Slice):
                 'chain': self.chain(params)}
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         lo, hi = VALUES[params['values']]
         torch_dt = DTYPES[params['dt']].torch
         n = plan['n']
-        lines = [
-            'import sys', 'import torch', IMPORTS['tilelang'], '', SOURCES, '', REFERENCE, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.tilelang_kernel(params, plan), '',
-            'def reference(x):',
-            "    return _warp_reference(x, PLAN['slots'], PLAN['chain'], PLAN['thr'])",
-            '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'tilelang', 'none')",
-            f'    x = _slice_values(({n},), {lo}, {hi}, 0, seed, 1)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x)',
-            f'    X = _slice_storage(x, {torch_dt!r})',
-            f'    for label, options in {self.variants(params, "tilelang")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output(({n},), {torch_dt!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].double(), storage[-{GUARD}:].double()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=warp variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=warp variant={label}')",
-            "            _slice_compare(out, expected, f'slice=warp variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        ref = "def reference(x):\n    return _warp_reference(x, PLAN['slots'], PLAN['chain'], PLAN['thr'])"
+        setup = [
+            f'x = _slice_values(({n},), {lo}, {hi}, 0, seed, 1)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x)',
+            f'X = _slice_storage(x, {torch_dt!r})',
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, extra_defs=(REFERENCE,), reference=ref, setup=setup,
+            out_shape=f'({n},)', out_dtype=repr(torch_dt), launch_call='launch(X, out, options)',
+        )
 
     def tilelang_kernel(self, params, plan):
         n, dt = plan['n'], DTYPES[params['dt']].tilelang
@@ -283,27 +238,8 @@ class WarpSlice(Slice):
         body += ['    ' + s for s in steps]
         body += [f'    if idx < {n}:', f'        Y[idx] = {state["cur"]}']
         signature = f'X: T.Tensor(({n},), "{dt}"), Y: T.Tensor(({n},), "{dt}")'
-        kernel = f'T.Kernel({blocks}, threads={th}) as bx'
-        inner = '\n'.join('                ' + line for line in body)
-        return f'''def build(configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with {kernel}:
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, out, options):
-    key = repr(sorted(options.get('pass_configs', {{}}).items()))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options.get('pass_configs'))
-    _KERNELS[key](X, out)'''
+        return tilelang_launch(signature, body, str(blocks), params='X, out',
+                               threads=str(th), dynamic_threads=False)
 
 
 # Lane semantics of the CUDA intrinsics (__shfl_*_sync with a segment width,

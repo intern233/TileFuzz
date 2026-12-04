@@ -90,13 +90,7 @@ class MemorySlice(Slice):
 
     # ---- legalization -------------------------------------------------------
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if backend == 'cutile':
             return self.legalize_cutile(params)
         dt = params['dt']
@@ -122,9 +116,7 @@ class MemorySlice(Slice):
             src_shape = (cut_cols + params['origin'], cut_rows + params['origin'] + params['row_pad'])
         else:
             src_shape = (cut_rows + params['origin'], cut_cols + params['origin'] + params['row_pad'])
-        if not params['pair']:
-            params['warps2' if backend == 'triton' else 'threads2'] = params['warps' if backend == 'triton'
-                                                                            else 'threads']
+        pair_variants(params, backend)
         nonneg = d.kind == 'uint'
         return {'backend': backend, 'tile': tile, 'rows': rows, 'cols': cols, 'cut_rows': cut_rows,
                 'cut_cols': cut_cols, 'src_shape': src_shape, 'dt': dt, 'in_dt': dt, 'out_dt': dt,

@@ -35,7 +35,7 @@ the buffer type by a copy. Rows past the row count are computed like the
 others (the input is padded to whole blocks); a masked store must leave
 them at the canary 7.
 """
-from .base import GUARD, IMPORTS, Slice, launch_options
+from .base import Slice, launch_options, tilelang_launch
 from .dtypes import DTYPES
 
 OPS = ('copy', 'ewise', 'shift', 'rowsum', 'rowmax', 'colsum')
@@ -104,13 +104,7 @@ class TlayoutSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        space = self.normalize_space(params, backend)
         bm, bn, dt = params['bm'], params['bn'], params['dt']
         while params['threads'] > bm * bn:
             params['threads'] //= 2
@@ -180,57 +174,19 @@ class TlayoutSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         torch_dt = DTYPES[params['dt']].torch
         shape = (plan['padded'], params['bn'])
-        lines = [
-            'import sys', 'import torch', IMPORTS['tilelang'], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.tilelang_kernel(params, plan), '',
-            REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'tilelang', 'none')",
-            f'    x = _slice_values({shape!r}, -{INPUT_BOUND}, {INPUT_BOUND}, 0, seed, 1)',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = reference(x)',
-            f'    X = _slice_storage(x, {torch_dt!r})',
-            f'    for label, options in {self.variants(params, "tilelang")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output({shape!r}, {torch_dt!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].double(), storage[-{GUARD}:].double()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=tlayout variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=tlayout variant={label}')",
-            "            _slice_compare(out, expected, f'slice=tlayout variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'x = _slice_values({shape!r}, -{INPUT_BOUND}, {INPUT_BOUND}, 0, seed, 1)',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = reference(x)',
+            f'X = _slice_storage(x, {torch_dt!r})',
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            out_shape=repr(shape), out_dtype=repr(torch_dt), launch_call='launch(X, out, options)',
+        )
 
     def tilelang_kernel(self, params, plan):
         p = params
@@ -282,26 +238,8 @@ class TlayoutSlice(Slice):
             body += [f'for i, j in T.Parallel({bm}, {bn}):', f'    if by * {bm} + i < {rows}:',
                      f'        O[by * {bm} + i, j] = {last}[i, j]']
         signature = f'X: T.Tensor(({padded}, {bn}), "{dt}"), O: T.Tensor(({padded}, {bn}), "{dt}")'
-        inner = '\n'.join('                ' + line for line in body)
-        return f'''def build(configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({plan['blocks']}, threads={th}) as by:
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, out, options):
-    key = repr(sorted(options.get('pass_configs', {{}}).items()))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options.get('pass_configs'))
-    _KERNELS[key](X, out)'''
+        return tilelang_launch(signature, body, str(plan['blocks']), params='X, out',
+                               kernel_var='by', threads=str(th), dynamic_threads=False)
 
 
 REFERENCE = '''def reference(x):

@@ -12,7 +12,7 @@ values are bounded before narrowing casts or chained MMA so every stage is
 0-ULP bit-for-bit exact in float32 and matches the PyTorch float64 reference
 without floating-point ordering ambiguity (including cross-CTA atomic_add).
 """
-from .base import CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, IMPORTS, Slice, legalize_cutile_configs, pair_variants
+from .base import CUTILE_OPT_LEVELS, HIP_TARGETS, Slice, legalize_cutile_configs, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import warp_partition
 
@@ -69,13 +69,7 @@ class PipelineSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
 
         if params["stage2"] == "transpose_add":
             params["bn"] = params["bm"]
@@ -141,71 +135,23 @@ class PipelineSlice(Slice):
         }
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError("slice program parameters are not legalized")
-        backend = program.backend
-        seed = config.input_seed if config is not None else 0
-        from .runtime import SOURCES
-
+        params, plan = self.validated_plan(program)
         m, n, k = plan["m"], plan["n"], plan["k"]
         mma_torch = DTYPES[params["mma_dt"]].torch
-        out_torch = DTYPES[plan["out_dt"]].torch
-        lines = [
-            "import sys",
-            "import torch",
-            IMPORTS[backend],
-            "",
-            SOURCES,
-            "",
-            f"PLAN = {self.plan_data(params, plan)!r}",
-            "",
-            self.kernel_source(params, plan, backend),
-            "",
-            REFERENCE,
-            "",
-            "def main():",
-            f"    seed = {seed!r}",
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{params.get('cfg_amd', 'none')!r})",
-            f"    a = _slice_values(({m}, {k}), -1, 1, 0, seed, 1)",
-            f"    b = _slice_values(({k}, {n}), -1, 1, 0, seed, 2)",
-            f"    d = _slice_values(({n}, {n}), -1, 1, 0, seed, 3)",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            "    expected = reference(a, b, d)",
-            f"    A = _slice_storage(a, {mma_torch!r})",
-            f"    B = _slice_storage(b, {mma_torch!r})",
-            f"    D = _slice_storage(d, {mma_torch!r})",
-            f"    for label, options in {self.variants(params, backend)!r}:",
-            "        previous = None",
-            "        for run in range(2):",
-            f"            storage, out = _slice_output(tuple(expected.shape), {out_torch!r}, {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            "            try:",
-            "                launch(A, B, D, out, options)",
-            "                torch.cuda.synchronize()",
-            "            except Exception as exc:",
-            "                _slice_reject(exc)",
-            "                raise",
-            "            if compile_only:",
-            "                break",
-            f"            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])",
-            "            if not bool((guard == 7).all()):",
-            f"                raise RuntimeError(f'WRONG RESULT: output canary modified by slice={self.name} variant={{label}}')",
-            "            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):",
-            f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice={self.name} variant={{label}}')",
-            f"            _slice_compare(out, expected, f'slice={self.name} variant={{label}}')",
-            "            previous = out.clone()",
-            "    print('ALL PASSED')",
-            "",
-            "if __name__ == '__main__':",
-            "    try:",
-            "        main()",
-            "    finally:",
-            "        _slice_lowering(globals())",
+        setup = [
+            f"a = _slice_values(({m}, {k}), -1, 1, 0, seed, 1)",
+            f"b = _slice_values(({k}, {n}), -1, 1, 0, seed, 2)",
+            f"d = _slice_values(({n}, {n}), -1, 1, 0, seed, 3)",
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            "expected = reference(a, b, d)",
+            f"A = _slice_storage(a, {mma_torch!r})",
+            f"B = _slice_storage(b, {mma_torch!r})",
+            f"D = _slice_storage(d, {mma_torch!r})",
         ]
-        return "\n".join(lines) + "\n"
+        return self.render_harness(
+            program, config, plan=plan, reference=REFERENCE, setup=setup,
+            launch_call="launch(A, B, D, out, options)",
+        )
 
     # ---- Triton --------------------------------------------------------------
     def triton_kernel(self, params, plan):
@@ -376,27 +322,10 @@ class PipelineSlice(Slice):
             f'A: T.Tensor(({m}, {k}), "{mma_t}"), B: T.Tensor(({k}, {n}), "{mma_t}"), '
             f'D: T.Tensor(({n}, {n}), "{mma_t}"), {o_sig}'
         )
-        body = "\n".join("                " + line for line in lines)
-        zero_line = "    out.zero_()\n" if s3 == "atomic_colsum" else ""
-        return f"""def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({params['gm']}, threads=threads) as bx:
-{body}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(A, B, D, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-{zero_line}    _KERNELS[key](A, B, D, out)"""
+        return tilelang_launch(
+            signature, lines, str(params["gm"]), params="A, B, D, out",
+            pre_call=("out.zero_()",) if s3 == "atomic_colsum" else (),
+        )
 
     # ---- cuTile --------------------------------------------------------------
     def cutile_kernel(self, params, plan):

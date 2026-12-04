@@ -35,7 +35,7 @@ from .base import (CUTILE_OPT_LEVELS, GUARD, HIP_TARGETS, Slice, TILELANG_SHAPES
                    parse_shape, triton_offsets, valid_extents)
 from .cast import cutile_axis_index
 from .dtypes import DTYPES
-from .runtime import CUTILE_IMPORT, SOURCES
+from .runtime import CUTILE_IMPORT, runtime_sources
 
 FLOAT = ('f16', 'bf16', 'f32', 'f64')
 F32_64 = ('f32', 'f64')
@@ -761,13 +761,7 @@ class MathSlice(Slice):
     def legalize(self, params, backend):
         if backend == 'cutile':
             return self.legalize_cutile(params)
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         fn = CATALOGS[backend][params['fn']]
         if backend == 'triton' and params['cfg_target'] in HIP_TARGETS and not hip_supports(fn):
             # PTX inline assembly and CUDA-only libdevice functions have no
@@ -917,22 +911,14 @@ class MathSlice(Slice):
                           f'T.copy(of, O{origin})']
         signature = ', '.join(f'A{k}: T.Tensor({valid!r}, "{TILELANG_TYPE[dt]}")' for k, dt in enumerate(types))
         signature += f', O: T.Tensor({valid!r}, "{out_t}")'
-        text = tilelang_launch(signature, lines)
-        return text.replace('def launch(X, Y, out, options):', 'def launch(A, out, options):').replace(
-            '_KERNELS[key](X, Y, out)', '_KERNELS[key](*A, out)')
+        return tilelang_launch(signature, lines, params='A, out', call='*A, out')
 
     # ---- cuTile -------------------------------------------------------------
     def legalize_cutile(self, params):
         """Repair a cuTile program: the types its target has, the knobs the call takes (a mode only
         where the entry and the type allow it, flush_to_zero for float32), the operand regime the mode
         keeps exact, a bitcast target, and a grid of blocks that each hold part of the array."""
-        space = self.space('cutile')
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, 'cutile')
         fn = CATALOGS['cutile'][params['fn']]
         arch = CUTILE_ARCH[params['cfg_target']]
 
@@ -1048,100 +1034,40 @@ class MathSlice(Slice):
             '', '', 'def launch(A, out, options):',
             f'    _slice_cutile_launch(kernel, ({plan["grid"]}, 1, 1), (*A, out), options)'])
 
-    def emit_cutile(self, params, plan, seed):
-        fn = plan['fn']
-        kernel = self.cutile_kernel(params, plan)
-        valid = tuple(plan['valid'])
-        n = math.prod(valid)
-        arity = len(plan['types'])
-        storage = list(plan['types'])  # cuTile takes torch's unsigned tensors as they are
-        store = plan['store']
-        if fn.sem == 'bitcast':
-            reference = [f"    want = _slice_values_of(_slice_tensor(a0, {storage[0]!r}, 'cpu').view(torch.{TORCH_TYPE[plan['out']]}), "
-                         f"{plan['out']!r})"]
-        else:
-            reference = [f"    want = [_slice_meval_ct({plan['sem']!r}, {plan['mode']!r}, [a[i] for a in args], "
-                         f"{plan['types']!r}, {plan['out']!r}, {plan['ftz']!r}, {plan['common']!r}) for i in range({n})]"]
-        if store != plan['out']:
-            reference.append(f'    want = [None if w is None else (float(w) if {is_float(store)!r} else int(w)) '
-                             f'for w in want]')
-        label = f"slice=math fn={params['fn']} {plan['in_dt']}"
-        lines = [
-            'import sys', 'import torch', CUTILE_IMPORT, '', SOURCES, '', CUTILE_MATH_SOURCES, '', kernel, '',
-            'def reference_case(seed):',
-            '    """Operand values and the expected result values (CPU only)."""',
-        ] + self.operand_lists(params, plan) + [
-            f'    args = [{", ".join(f"a{k}" for k in range(arity))}]',
-        ] + reference + [
-            '    return args, want',
-            '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'cutile', 'none')",
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    args, want = reference_case(seed)',
-            f'    A = [_slice_tensor(a, s).view({valid!r}) for a, s in zip(args, {storage!r})]',
-            f'    for label, options in {self.variants(params, "cutile")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage = _slice_tensor([7] * {n + 2 * GUARD}, {store!r})',
-            f'            out = storage[{GUARD}:{GUARD + n}].view({valid!r})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(A, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = _slice_values_of(storage[:{GUARD}], {store!r}) + '
-            f'_slice_values_of(storage[-{GUARD}:], {store!r})',
-            '            if any(g != 7 for g in guard):',
-            f"                raise RuntimeError(f'WRONG RESULT: output canary modified by {label} variant={{label}}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of {label} variant={{label}}')",
-            f'            got = _slice_values_of(out, {store!r})',
-            f"            _slice_mcheck(got, want, f'{label} variant={{label}}', {plan['out']!r}, {plan['ulps']!r}, "
-            f'{fn.signed!r})',
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
-        ]
-        return '\n'.join(lines) + '\n'
-
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
+        params, plan = self.validated_plan(program)
         seed = config.input_seed if config is not None else 0
         backend = program.backend
         fn = plan['fn']
+        kernel = self.kernel_source(params, plan, backend)
         if backend == 'cutile':
-            return self.emit_cutile(params, plan, seed)
-        kernel = self.triton_kernel(params, plan) if backend == 'triton' else self.tilelang_kernel(params, plan)
-        vendor = 'hip' if params.get('cfg_target') in HIP_TARGETS else 'cuda'
-        imports = (f'import triton\nimport triton.language as tl\nfrom triton.language.extra.{vendor} import libdevice'
-                   if backend == 'triton' else 'import tilelang\nimport tilelang.language as T')
+            imports = CUTILE_IMPORT
+            extra = [CUTILE_MATH_SOURCES, '']
+            storage = list(plan['types'])
+            store = store_storage = plan['store']
+            ulps = plan['ulps']
+        else:
+            vendor = 'hip' if params.get('cfg_target') in HIP_TARGETS else 'cuda'
+            imports = (f'import triton\nimport triton.language as tl\nfrom triton.language.extra.{vendor} import libdevice'
+                       if backend == 'triton' else 'import tilelang\nimport tilelang.language as T')
+            extra = []
+            # Triton reads unsigned 16-64 bit operands from signed buffers of the same width;
+            # TileLang takes torch's unsigned tensors.
+            storage = [('i' + dt[1:] if backend == 'triton' and dt in ('u16', 'u32', 'u64') else dt)
+                       for dt in plan['types']]
+            store = plan['store']
+            store_storage = 'i' + store[1:] if backend == 'triton' and store in ('u16', 'u32', 'u64') else store
+            ulps = fn.ulps
         valid = tuple(plan['valid'])
         n = math.prod(valid)
         arity = len(plan['types'])
-        # Triton reads unsigned 16-64 bit operands from signed buffers of the
-        # same width; TileLang takes torch's unsigned tensors.
-        storage = [('i' + dt[1:] if backend == 'triton' and dt in ('u16', 'u32', 'u64') else dt)
-                   for dt in plan['types']]
-        store = plan['store']
-        store_storage = 'i' + store[1:] if backend == 'triton' and store in ('u16', 'u32', 'u64') else store
         if fn.sem == 'bitcast':
-            twin = TORCH_TYPE[storage_twin(plan, backend)]
+            twin = TORCH_TYPE[plan['out'] if backend == 'cutile' else storage_twin(plan, backend)]
             reference = [f"    want = _slice_values_of(_slice_tensor(a0, {storage[0]!r}, 'cpu').view(torch.{twin}), "
                          f"{plan['out']!r})"]
+        elif backend == 'cutile':
+            reference = [f"    want = [_slice_meval_ct({plan['sem']!r}, {plan['mode']!r}, [a[i] for a in args], "
+                         f"{plan['types']!r}, {plan['out']!r}, {plan['ftz']!r}, {plan['common']!r}) for i in range({n})]"]
         else:
             reference = [f'    want = [_slice_meval({fn.sem!r}, {fn.mode!r}, [a[i] for a in args], '
                          f'{plan["types"]!r}, {fn.wraps or plan["out"]!r}) for i in range({n})]']
@@ -1155,7 +1081,7 @@ class MathSlice(Slice):
                              f'for w in want]')
         label = f"slice=math fn={params['fn']} {plan['in_dt']}"
         lines = [
-            'import sys', 'import torch', imports, '', SOURCES, '', kernel, '',
+            'import sys', 'import torch', imports, '', runtime_sources(backend, math=True), '', *extra, kernel, '',
             'def reference_case(seed):',
             '    """Operand values and the expected result values (CPU only)."""',
         ] + self.operand_lists(params, plan) + [
@@ -1190,7 +1116,7 @@ class MathSlice(Slice):
             '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
             f"                raise RuntimeError(f'WRONG RESULT: repeat determinism of {label} variant={{label}}')",
             f'            got = _slice_values_of(out, {store!r})',
-            f"            _slice_mcheck(got, want, f'{label} variant={{label}}', {plan['out']!r}, {fn.ulps!r}, "
+            f"            _slice_mcheck(got, want, f'{label} variant={{label}}', {plan['out']!r}, {ulps!r}, "
             f'{fn.signed!r})',
             '            previous = out.clone()',
             "    print('ALL PASSED')",

@@ -24,7 +24,7 @@ its blocks in ascending order: every row then meets a finite score in its
 first computed block (as the examples assume), so the online softmax never
 rescales from -inf to -inf.
 """
-from .base import GUARD, HIP_TARGETS, IMPORTS, Slice, launch_options, pair_variants
+from .base import HIP_TARGETS, Slice, pair_variants, tilelang_launch
 from .dtypes import DTYPES
 from .gemm import mma_k_min, warp_partition
 
@@ -35,6 +35,7 @@ EXACT = {'f32': 2 ** 24, 'f16': 2048, 'bf16': 256}
 class BsparseSlice(Slice):
     name = 'bsparse'
     backends = ('tilelang', 'triton')
+    math_runtime = True
     SIMPLEST = {'kind': 'gemm', 'mode': 'mask', 'stage': 'global', 'mdt': 'int8', 'order': 'asc', 'density': 'full'}
 
     def space(self, backend):
@@ -55,13 +56,7 @@ class BsparseSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         p = params
         if p['mode'] == 'index':
             p['mdt'] = 'int32'
@@ -121,16 +116,6 @@ class BsparseSlice(Slice):
         return {'backend': backend, 'in_dt': p['dt'], 'out_dt': p['out_dt'], 'mshape': shape,
                 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        config = launch_options(params, backend)
-        if backend == 'triton':
-            first = (f"w{params['warps']}", {'num_warps': params['warps'], **config})
-            second = (f"w{params['warps2']}", {'num_warps': params['warps2'], **config})
-        else:
-            first = (f"t{params['threads']}", {'threads': params['threads'], **config})
-            second = (f"t{params['threads2']}", {'threads': params['threads2'], **config})
-        return [first] if not params['pair'] or first[0] == second[0] else [first, second]
-
     def dims(self, params):
         p = params
         if p['kind'] == 'gemm':
@@ -148,80 +133,36 @@ class BsparseSlice(Slice):
 
     # ---- harness ------------------------------------------------------------
     def emit(self, program, config):
-        params = dict(program.params)
-        backend = program.backend
-        plan = self.legalize(params, backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         p = params
-        in_torch, out_torch = DTYPES[p['dt']].torch, DTYPES[plan['out_dt']].torch
+        in_torch = DTYPES[p['dt']].torch
         mtorch = {'int8': 'int8', 'bool': 'bool', 'int32': 'int32'}[p['mdt']]
         if p['kind'] == 'gemm':
-            inputs = ["    a = _slice_values((P['m'], P['k']), -2, 2, 0, seed, 1)",
-                      "    b = _slice_values((P['k'], P['n']), -2, 2, 0, seed, 2)",
-                      "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-                      '    expected = reference_gemm(a, b, mask)',
-                      f'    X, Y = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
-                      '    Z = Y']
+            inputs = ["a = _slice_values((P['m'], P['k']), -2, 2, 0, seed, 1)",
+                      "b = _slice_values((P['k'], P['n']), -2, 2, 0, seed, 2)",
+                      "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+                      'expected = reference_gemm(a, b, mask)',
+                      f'X, Y = _slice_storage(a, {in_torch!r}), _slice_storage(b, {in_torch!r})',
+                      'Z = Y']
             shape = "(P['m'], P['n'])"
         else:
-            inputs = [f"    q = _slice_sparse((P['sq'], P['d']), {p['nnz']}, seed, 1)",
-                      f"    k = _slice_sparse((P['sk'], P['d']), {p['nnz']}, seed, 2)",
-                      "    v = _slice_values((P['sk'], P['d']), -4, 4, 0, seed, 3)",
-                      "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-                      '    expected = reference_attn(q, k, v, mask)',
-                      f'    X, Y, Z = (_slice_storage(t, {in_torch!r}) for t in (q, k, v))']
+            inputs = [f"q = _slice_sparse((P['sq'], P['d']), {p['nnz']}, seed, 1)",
+                      f"k = _slice_sparse((P['sk'], P['d']), {p['nnz']}, seed, 2)",
+                      "v = _slice_values((P['sk'], P['d']), -4, 4, 0, seed, 3)",
+                      "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+                      'expected = reference_attn(q, k, v, mask)',
+                      f'X, Y, Z = (_slice_storage(t, {in_torch!r}) for t in (q, k, v))']
             shape = "(P['sq'], P['d'])"
-        lines = [
-            'import sys', 'import torch', IMPORTS[backend], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.kernel_source(params, plan, backend), '',
-            MASKS, '', REFERENCE, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({p.get('cfg_target', 'native')!r}, {backend!r}, "
-            f"{p.get('cfg_amd', 'none')!r})",
-            '    P = PLAN',
-            '    mask, idx, cnt = masks(seed)',
-        ] + inputs + [
-            f"    Mask = torch.tensor(mask, dtype=torch.{mtorch}, device='cuda')",
-            "    Idx = torch.tensor(idx, dtype=torch.int32, device='cuda')",
-            "    Cnt = torch.tensor(cnt, dtype=torch.int32, device='cuda')",
-            f'    for label, options in {self.variants(params, backend)!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f'            storage, out = _slice_output({shape}, {out_torch!r}, {GUARD})',
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(X, Y, Z, Mask, Idx, Cnt, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=bsparse variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=bsparse variant={label}')",
-            "            _slice_compare(out, expected, f'slice=bsparse variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            'P = PLAN', 'mask, idx, cnt = masks(seed)', *inputs,
+            f"Mask = torch.tensor(mask, dtype=torch.{mtorch}, device='cuda')",
+            "Idx = torch.tensor(idx, dtype=torch.int32, device='cuda')",
+            "Cnt = torch.tensor(cnt, dtype=torch.int32, device='cuda')",
         ]
-        return '\n'.join(lines) + '\n'
-
-    def kernel_source(self, params, plan, backend):
-        if backend == 'triton':
-            return self.triton_kernel(params, plan)
-        return self.tilelang_kernel(params, plan)
+        return self.render_harness(
+            program, config, plan=plan, extra_defs=(MASKS,), reference=REFERENCE,
+            setup=setup, out_shape=shape, launch_call='launch(X, Y, Z, Mask, Idx, Cnt, out, options)',
+        )
 
     # ---- TileLang -------------------------------------------------------------
     def tilelang_kernel(self, params, plan):
@@ -310,26 +251,7 @@ class BsparseSlice(Slice):
             out_shape = (sq, d)
         signature += (f'Mask: T.Tensor({mshape}, "{mdt}"), Idx: T.Tensor({mshape}, "int32"), '
                       f'Cnt: T.Tensor({mshape[:-1]}, "int32"), O: T.Tensor({out_shape}, "{out_t}")')
-        inner = '\n'.join('                ' + line for line in lines)
-        return f'''def build(threads, configs):
-    @tilelang.jit(pass_configs=configs)
-    def kern():
-        @T.prim_func
-        def main({signature}):
-            with T.Kernel({grid}, threads=threads) as {names}:
-{inner}
-        return main
-    return kern()
-
-
-_KERNELS = {{}}
-
-
-def launch(X, Y, Z, Mask, Idx, Cnt, out, options):
-    key = (options['threads'], repr(sorted(options.get('pass_configs', {{}}).items())))
-    if key not in _KERNELS:
-        _KERNELS[key] = build(options['threads'], options.get('pass_configs'))
-    _KERNELS[key](X, Y, Z, Mask, Idx, Cnt, out)'''
+        return tilelang_launch(signature, lines, grid, params='X, Y, Z, Mask, Idx, Cnt, out', kernel_var=names)
 
     # ---- Triton ---------------------------------------------------------------
     def triton_kernel(self, params, plan):

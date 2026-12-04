@@ -16,7 +16,7 @@ product and partial sum is a multiple of 1/16 below 2**14: the float64
 reference is exact in float32 and outputs are compared bit for bit.
 bf16/fp16 operands take no scale (Triton accepts none for them).
 """
-from .base import GUARD, IMPORTS, Slice, launch_options
+from .base import Slice
 
 FORMATS = ('e4m3', 'e5m2', 'e2m1', 'bf16', 'fp16')
 TORCH = {'e4m3': 'float8_e4m3fn', 'e5m2': 'float8_e5m2', 'bf16': 'bfloat16', 'fp16': 'float16', 'e2m1': 'uint8'}
@@ -39,13 +39,7 @@ class ScaledSlice(Slice):
         return space
 
     def legalize(self, params, backend):
-        space = self.space(backend)
-        for knob, values in space.items():
-            if params.get(knob) not in values:
-                params[knob] = values[0]
-        for knob in list(params):
-            if knob not in space:
-                del params[knob]
+        self.normalize_space(params, backend)
         if params.get('cfg_target') in NO_E4M3:
             # Triton rejects fp8e4nv up front below sm_89 ("type fp8e4nv not
             # supported in this architecture"); keep the slot fp8 with e5m2
@@ -63,15 +57,9 @@ class ScaledSlice(Slice):
         return {'backend': backend, 'm': params['m'] * params['blocks'], 'n': params['n'], 'k': ktot,
                 'bound': bound, 'mag': mag, 'out_dt': 'f32', 'pre': [], 'post': [], 'semantics': 'floor'}
 
-    def variants(self, params, backend):
-        return [(f"w{params['warps']}", {'num_warps': params['warps'], **launch_options(params, backend)})]
-
     def plan_data(self, params, plan):
         return {'fa': params['fa'], 'fb': params['fb'], 'sa': params['sa'], 'sb': params['sb'],
                 'm': plan['m'], 'n': plan['n'], 'k': plan['k']}
-
-    def kernel_source(self, params, plan, backend):
-        return self.triton_kernel(params, plan)
 
     def triton_kernel(self, params, plan):
         m, n, k, kloop = params['m'], params['n'], params['k'], params['kloop']
@@ -107,59 +95,24 @@ class ScaledSlice(Slice):
             f"    kernel[({params['blocks']},)](A, SA, B, SB, out, **options)"])
 
     def emit(self, program, config):
-        params = dict(program.params)
-        plan = self.legalize(params, program.backend)
-        if params != program.params:
-            raise ValueError('slice program parameters are not legalized')
-        from .runtime import SOURCES
-        seed = config.input_seed if config is not None else 0
+        params, plan = self.validated_plan(program)
         m, n, k, mag = plan['m'], plan['n'], plan['k'], plan['mag']
-        lines = [
-            'import sys', 'import torch', IMPORTS['triton'], '', SOURCES, '',
-            f'PLAN = {self.plan_data(params, plan)!r}', '', self.triton_kernel(params, plan), '',
-            HELPERS, '',
-            'def main():',
-            f'    seed = {seed!r}',
-            f"    compile_only = _slice_target({params.get('cfg_target', 'native')!r}, 'triton', "
-            f"{params.get('cfg_amd', 'none')!r})",
-            f'    a = _slice_values(({m}, {k}), {-mag}, {mag}, 0, seed, 1)',
-            f'    b = _slice_values(({k}, {n}), {-mag}, {mag}, 0, seed, 2)',
-            f'    ea = _slice_values(({m}, {k // GROUP}), -2, 2, 0, seed, 3) * PLAN["sa"]',
-            f'    eb = _slice_values(({n}, {k // GROUP}), -2, 2, 0, seed, 4) * PLAN["sb"]',
-            "    print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
-            '    expected = _scaled_reference(a, b, ea, eb)',
-            "    A, B = _scaled_encode(a, PLAN['fa'], 1), _scaled_encode(b, PLAN['fb'], 0)",
-            '    SA = (ea + 127).to(torch.uint8).cuda()',
-            '    SB = (eb + 127).to(torch.uint8).cuda()',
-            f'    for label, options in {self.variants(params, "triton")!r}:',
-            '        previous = None',
-            '        for run in range(2):',
-            f"            storage, out = _slice_output(({m}, {n}), 'float32', {GUARD})",
-            "            print(f'TILESMITH_STAGE=execute:{label}:{run}', file=sys.stderr, flush=True)",
-            '            try:',
-            '                launch(A, SA, B, SB, out, options)',
-            '                torch.cuda.synchronize()',
-            '            except Exception as exc:',
-            '                _slice_reject(exc)',
-            '                raise',
-            '            if compile_only:',
-            '                break',
-            f'            guard = torch.cat([storage[:{GUARD}].float(), storage[-{GUARD}:].float()])',
-            '            if not bool((guard == 7).all()):',
-            "                raise RuntimeError(f'WRONG RESULT: output canary modified by slice=scaled variant={label}')",
-            '            if previous is not None and not torch.equal(_slice_bits(previous), _slice_bits(out)):',
-            "                raise RuntimeError(f'WRONG RESULT: repeat determinism of slice=scaled variant={label}')",
-            "            _slice_compare(out, expected, f'slice=scaled variant={label}')",
-            '            previous = out.clone()',
-            "    print('ALL PASSED')",
-            '',
-            "if __name__ == '__main__':",
-            '    try:',
-            '        main()',
-            '    finally:',
-            '        _slice_lowering(globals())',
+        setup = [
+            f'a = _slice_values(({m}, {k}), {-mag}, {mag}, 0, seed, 1)',
+            f'b = _slice_values(({k}, {n}), {-mag}, {mag}, 0, seed, 2)',
+            f'ea = _slice_values(({m}, {k // GROUP}), -2, 2, 0, seed, 3) * PLAN["sa"]',
+            f'eb = _slice_values(({n}, {k // GROUP}), -2, 2, 0, seed, 4) * PLAN["sb"]',
+            "print('TILESMITH_STAGE=reference', file=sys.stderr, flush=True)",
+            'expected = _scaled_reference(a, b, ea, eb)',
+            "A, B = _scaled_encode(a, PLAN['fa'], 1), _scaled_encode(b, PLAN['fb'], 0)",
+            'SA = (ea + 127).to(torch.uint8).cuda()',
+            'SB = (eb + 127).to(torch.uint8).cuda()',
         ]
-        return '\n'.join(lines) + '\n'
+        return self.render_harness(
+            program, config, plan=plan, reference=HELPERS, setup=setup,
+            out_shape=f'({m}, {n})', out_dtype="'float32'",
+            launch_call='launch(A, SA, B, SB, out, options)',
+        )
 
     def input_shapes(self, plan):
         return (plan['m'], plan['k']), (plan['k'], plan['n'])
